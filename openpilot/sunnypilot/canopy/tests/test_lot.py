@@ -34,8 +34,9 @@ class Gps:
 
 
 class CS:
-  def __init__(self, gear="drive"):
+  def __init__(self, gear="drive", steer=0.0):
     self.gearShifter = gear
+    self.steeringAngleDeg = steer
 
   def set(self, gear):
     self.gearShifter = gear
@@ -292,3 +293,54 @@ def test_no_cue_while_stopped_or_at_speed(paths):
   assert m.cue is None
   m.update(Gps(), CS(), 5.0, now=1003.0)      # 11 mph
   assert m.cue is None
+
+
+def test_starts_on_the_manoeuvre_with_no_map_underneath(paths):
+  """A pull-in in an unmapped lot: creeping, one stop, the wheel worked. No polygon involved."""
+  m, idx, live, posts, _, log, bays = paths
+  write_index(idx)
+  far = Gps(LAT + 0.05, LON + 0.05)
+  t = 1000.0
+  for mph_v, steer in ((6.0, 0.0), (4.0, 20.0), (1.5, 35.0), (0.2, 40.0), (2.0, 55.0), (3.0, 70.0),
+                       (3.0, 70.0), (3.0, 70.0), (3.0, 70.0)):
+    t += 0.6
+    m.update(far, CS(steer=steer), mph_v / 2.23694, now=t)
+  assert m.active and m.trigger == "maneuver"
+  assert posts and posts[0][0][2] == "lot"
+
+
+def test_a_slow_crawl_with_no_stop_and_no_wheel_does_not_start(paths):
+  m, idx, live, posts, _, log, bays = paths
+  write_index(idx)
+  far = Gps(LAT + 0.05, LON + 0.05)
+  t = 1000.0
+  for _ in range(12):
+    t += 0.6
+    assert m.update(far, CS(steer=0.0), 5.0 / 2.23694, now=t) is False
+  assert not m.active and not m.trigger
+
+
+def test_a_slow_stop_without_wheel_work_does_not_start(paths):
+  m, idx, live, posts, _, log, bays = paths
+  write_index(idx)
+  far = Gps(LAT + 0.05, LON + 0.05)
+  t = 1000.0
+  for mph_v in (6.0, 4.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0):
+    t += 0.6
+    assert m.update(far, CS(steer=0.0), mph_v / 2.23694, now=t) is False
+  assert not m.active
+
+
+def test_the_stop_row_carries_the_approach_trace(paths):
+  m, idx, live, posts, _, log, bays = paths
+  write_index(idx)
+  write_bays(bays)
+  start(m)
+  m.update(Gps(), CS(), 1.34, now=1002.6, lane_prob=0.42)
+  for i in range(1, 5):
+    m.update(Gps(), CS(), 0.0, now=1002 + i, lane_prob=0.11)
+  r = rows(log)
+  stop = [x for x in r if x["kind"] == "stop"]
+  assert stop and len(stop[0]["trace"]) >= 3
+  assert all(len(e) == 3 for e in stop[0]["trace"])
+  assert any(e[2] is not None and abs(e[2] - 0.42) < 0.01 for e in stop[0]["trace"])

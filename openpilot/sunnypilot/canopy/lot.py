@@ -14,6 +14,7 @@ The area test is a point in polygon against a small index built on Forge from th
 layer (/opt/leaf-can/lotcam/build_index.py) and copied to the comma as /data/canopy/lot_index.json.
 No index file, no banner. Nothing here stores a coordinate beyond the polygon id.
 """
+import collections
 import json
 import math
 import os
@@ -45,6 +46,17 @@ CUE_RADIUS_M = 1.5    # within this of a bay's learned stop point he is as far i
 CUE_REARM_M = 4.0     # back this far from it and the cue is armed again
 CUE_ALIGN_DEG = 35.0
 CUE_MAX_MPH = 8.0
+
+# A pull-in is a manoeuvre, not a place, and his own logs prove a static map cannot see one: of the
+# three park events in his eight drives with rlogs, none is inside a mapped parking area, and the
+# car's own map named a road at three of four sampled park moments. So lot mode also starts on the
+# shape of the manoeuvre, at thresholds set to miss a pull-in rather than fire on a slow turn.
+MANEUVER_WINDOW_S = 12.0
+MANEUVER_MAX_MPH = 8.0
+MANEUVER_STOP_MPH = 0.7
+MANEUVER_STEER_DEG = 40.0   # total wheel travel in the window: a bay needs the wheel worked
+TRACE_HZ = 2.0
+TRACE_S = 20.0
 
 
 def point_in_poly(flat, lat: float, lon: float) -> bool:
@@ -122,6 +134,9 @@ class LotMode:
     self._bays_t = -1e9
     self.cued = set()
     self.cue = None       # ("full_in", {...}) once per bay per visit, for the caller to play
+    self.trigger = None   # "mapped" or "maneuver", why this visit started
+    self.trace = collections.deque(maxlen=int(TRACE_S * TRACE_HZ))   # (mph, steer_deg, lane_prob)
+    self._trace_t = -1e9
     self.travel = 0.0
     self.stops = 0
     self.steer_max = 0.0
@@ -175,6 +190,23 @@ class LotMode:
       bays = []
     self.bays = bays
 
+  def _sample_trace(self, now, mph, steer, lane):
+    """Speed, wheel and lane confidence at 2 Hz for the last 20 s, kept for the stop row."""
+    if now - self._trace_t < 1.0 / TRACE_HZ:
+      return
+    self._trace_t = now
+    self.trace.append((now, round(mph, 1), round(steer, 0), None if lane is None else round(float(lane), 2)))
+
+  def _maneuver(self, now) -> bool:
+    """The shape of a pull-in: creeping, at least one stop, the wheel worked, all inside the window."""
+    win = [e for e in self.trace if now - e[0] <= MANEUVER_WINDOW_S]
+    if len(win) < 6:
+      return False
+    mphs = [e[1] for e in win]
+    if min(mphs) > MANEUVER_STOP_MPH or max(mphs) > MANEUVER_MAX_MPH:
+      return False
+    return sum(abs(win[i][2] - win[i - 1][2]) for i in range(1, len(win))) >= MANEUVER_STEER_DEG
+
   def _cue_check(self, gps, mph, v_ego):
     """Fire once per bay when the nose reaches where he stopped last time in that bay."""
     if not self.bays or mph >= CUE_MAX_MPH or v_ego < 0.2:
@@ -209,7 +241,7 @@ class LotMode:
     self.active = False
     self._cand_since = self._out_since = None
     if self.started_at is not None:
-      self._log({"kind": "visit", "wall": round(wall, 1), "area": self.area, "reason": reason,
+      self._log({"kind": "visit", "wall": round(wall, 1), "area": self.area, "why": self.trigger, "reason": reason,
                  "secs": round(now - self.started_at, 1), "dist_m": round(self.total, 1),
                  "stops": self.stops, "steer_max_deg": round(self.steer_max, 1),
                  "lat": None if gps is None else round(gps.latitude, 6),
@@ -220,13 +252,19 @@ class LotMode:
                                "area": self.area, "wall": round(wall, 1)})
     self.area = None
 
-  def update(self, gps, car_state, v_ego: float, now: float | None = None, wall: float | None = None) -> bool:
+  def update(self, gps, car_state, v_ego: float, now: float | None = None, wall: float | None = None,
+             lane_prob: float | None = None) -> bool:
     """Returns True on the frame a start or an end happened (see last_event)."""
     now = time.monotonic() if now is None else now
     wall = time.time() if wall is None else wall
     self.last_event = None
     mph = v_ego * MS_TO_MPH
     gear = _gear(car_state)
+    try:
+      steer = abs(float(getattr(car_state, "steeringAngleDeg", 0.0) or 0.0))
+    except (TypeError, ValueError):
+      steer = 0.0
+    self._sample_trace(now, mph, steer, lane_prob)
     if self.active and gear == "reverse":  # forward-only: Reverse ends it, GPS or not
       self._end("reverse", now, wall)
       return True
@@ -242,7 +280,9 @@ class LotMode:
     here = area_at(self.idx, gps.latitude, gps.longitude)
 
     if not self.active:
-      if gear != "drive" or mph >= MAX_MPH or here is None:
+      mapped = here is not None
+      shaped = (not mapped) and self._maneuver(now)
+      if gear != "drive" or mph >= MAX_MPH or not (mapped or shaped):
         self._cand_since = None
         return False
       if self._cand_since is None:
@@ -250,6 +290,7 @@ class LotMode:
       if now - self._cand_since < START_HOLD_S:
         return False
       self.active, self.started_at, self.area = True, now, here
+      self.trigger = "mapped" if mapped else "maneuver"
       self._out_since = None
       self.travel = self.total = self.stops = self.steer_max = 0.0
       self._last_now = now
@@ -259,7 +300,7 @@ class LotMode:
       self.cue = None
       self._post(SOURCE, TEXT, "lot", BANNER_TIMEOUT_S)
       self._last_post = now
-      self.last_event = ("start", {"mph": round(mph, 1), "area": here, "wall": round(wall, 1)})
+      self.last_event = ("start", {"mph": round(mph, 1), "area": here, "why": self.trigger, "wall": round(wall, 1)})
       self._live(now, wall, force=True, active=True, mph=round(mph, 1), gear=gear, secs=0.0)
       return True
 
@@ -282,7 +323,8 @@ class LotMode:
         # last one is the bay depth for that bay, which the bay lanes on Forge build from.
         self._stop_logged = True
         self.stops += 1
-        self._log({"kind": "stop", "wall": round(wall, 1), "area": self.area, "mph": round(mph, 1),
+        self._log({"kind": "stop", "wall": round(wall, 1), "area": self.area, "why": self.trigger,
+                   "trace": [[e[1], e[2], e[3]] for e in self.trace], "mph": round(mph, 1),
                    "travel_m": round(self.travel, 1), "secs": round(now - self.started_at, 1),
                    "steer_max_deg": round(self.steer_max, 1),
                    "bearing": None if getattr(gps, "bearingDeg", None) is None else round(float(gps.bearingDeg), 1),

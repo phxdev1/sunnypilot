@@ -129,7 +129,13 @@ class LongitudinalPlannerSP:
     # Canopy: in a parking lot: purple banner and dotted path on the comma screen, logged as a visit
     # (Reverse ends it at once, Park is a park). Shadow only: nothing steers.
     try:
-      if self.lot.update(sm[self.resolver._gps_location_service], CS, CS.vEgo) and self.lot.last_event:
+      lane = None
+      try:
+        probs = sm['modelV2'].laneLineProbs
+        lane = float(max(probs)) if len(probs) else None
+      except Exception:
+        lane = None
+      if self.lot.update(sm[self.resolver._gps_location_service], CS, CS.vEgo, lane_prob=lane) and self.lot.last_event:
         kind, info = self.lot.last_event
         cloudlog.event(f"canopy_lot_{kind}", **info)
       if self.lot.cue is not None:
