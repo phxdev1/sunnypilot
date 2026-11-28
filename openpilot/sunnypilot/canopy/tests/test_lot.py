@@ -56,8 +56,10 @@ def paths(tmp_path, monkeypatch):
     clears.append(source)
     return True
 
-  m = lot.LotMode(path=str(idx), post=post, clear=clear, live_path=str(live), log_path=str(log))
-  return m, idx, live, posts, clears, log
+  bays = tmp_path / "lot_bays.json"
+  m = lot.LotMode(path=str(idx), post=post, clear=clear, live_path=str(live), log_path=str(log),
+                  bays_path=str(bays))
+  return m, idx, live, posts, clears, log, bays
 
 
 def write_index(path, rings=()):
@@ -65,13 +67,13 @@ def write_index(path, rings=()):
 
 
 def test_no_index_starts_nothing(paths):
-  m, idx, live, posts, _, log = paths
+  m, idx, live, posts, _, log, bays = paths
   assert m.update(Gps(), CS(), 3.0, now=1000.0) is False
   assert not m.active and not posts and not live.exists()
 
 
 def test_corrupt_index_is_a_no_op(paths):
-  m, idx, live, posts, _, log = paths
+  m, idx, live, posts, _, log, bays = paths
   idx.write_text("{not json")
   assert m.update(Gps(), CS(), 3.0, now=1000.0) is False
   idx.write_text(json.dumps({"polys": "nope", "cells": {}}))
@@ -81,14 +83,14 @@ def test_corrupt_index_is_a_no_op(paths):
 
 
 def test_index_is_not_loaded_at_speed(paths):
-  m, idx, live, posts, _, log = paths
+  m, idx, live, posts, _, log, bays = paths
   write_index(idx)
   assert m.update(Gps(), CS(), 40.0, now=1000.0) is False
   assert m.idx is None
 
 
 def test_outside_the_lot_starts_nothing(paths):
-  m, idx, live, posts, _, log = paths
+  m, idx, live, posts, _, log, bays = paths
   write_index(idx)
   far = Gps(LAT + 0.05, LON + 0.05)
   for i in range(6):
@@ -97,7 +99,7 @@ def test_outside_the_lot_starts_nothing(paths):
 
 
 def test_needs_a_gps_fix(paths):
-  m, idx, live, posts, _, log = paths
+  m, idx, live, posts, _, log, bays = paths
   write_index(idx)
   for i in range(6):
     assert m.update(Gps(fix=False), CS(), 3.0, now=1000.0 + i * 0.5) is False
@@ -105,7 +107,7 @@ def test_needs_a_gps_fix(paths):
 
 
 def test_starts_only_in_drive(paths):
-  m, idx, live, posts, _, log = paths
+  m, idx, live, posts, _, log, bays = paths
   write_index(idx)
   for i in range(6):
     assert m.update(Gps(), CS("park"), 3.0, now=1000.0 + i * 0.5) is False
@@ -113,7 +115,7 @@ def test_starts_only_in_drive(paths):
 
 
 def test_starts_after_the_hold_and_shows_the_lot_banner(paths):
-  m, idx, live, posts, _, log = paths
+  m, idx, live, posts, _, log, bays = paths
   write_index(idx)
   assert m.update(Gps(), CS(), 3.0, now=1000.0) is False
   assert m.update(Gps(), CS(), 3.0, now=1001.0) is False   # inside the 1.5 s hold
@@ -127,7 +129,7 @@ def test_starts_after_the_hold_and_shows_the_lot_banner(paths):
 
 
 def test_reverse_ends_it_at_once(paths):
-  m, idx, live, posts, clears, log = paths
+  m, idx, live, posts, clears, log, bays = paths
   write_index(idx)
   m.update(Gps(), CS(), 3.0, now=1000.0)
   assert m.update(Gps(), CS(), 3.0, now=1001.6)
@@ -137,7 +139,7 @@ def test_reverse_ends_it_at_once(paths):
 
 
 def test_park_ends_it(paths):
-  m, idx, live, posts, _, log = paths
+  m, idx, live, posts, _, log, bays = paths
   write_index(idx)
   m.update(Gps(), CS(), 3.0, now=1000.0)
   m.update(Gps(), CS(), 3.0, now=1001.6)
@@ -146,7 +148,7 @@ def test_park_ends_it(paths):
 
 
 def test_speed_over_the_exit_ends_it(paths):
-  m, idx, live, posts, _, log = paths
+  m, idx, live, posts, _, log, bays = paths
   write_index(idx)
   m.update(Gps(), CS(), 3.0, now=1000.0)
   m.update(Gps(), CS(), 3.0, now=1001.6)
@@ -155,7 +157,7 @@ def test_speed_over_the_exit_ends_it(paths):
 
 
 def test_leaving_the_area_ends_it_after_the_hold(paths):
-  m, idx, live, posts, _, log = paths
+  m, idx, live, posts, _, log, bays = paths
   write_index(idx)
   out = Gps(LAT + 0.05, LON + 0.05)
   m.update(Gps(), CS(), 3.0, now=1000.0)
@@ -167,7 +169,7 @@ def test_leaving_the_area_ends_it_after_the_hold(paths):
 
 
 def test_returning_inside_resets_the_out_timer(paths):
-  m, idx, live, posts, _, log = paths
+  m, idx, live, posts, _, log, bays = paths
   write_index(idx)
   out = Gps(LAT + 0.05, LON + 0.05)
   m.update(Gps(), CS(), 3.0, now=1000.0)
@@ -190,7 +192,7 @@ def rows(log):
 
 
 def test_a_stop_in_the_lot_is_logged_with_the_creep_into_it(paths):
-  m, idx, live, posts, _, log = paths
+  m, idx, live, posts, _, log, bays = paths
   write_index(idx)
   m.update(Gps(), CS(), 2.2, now=1000.0)
   m.update(Gps(), CS(), 2.2, now=1001.6)                 # start
@@ -206,7 +208,7 @@ def test_a_stop_in_the_lot_is_logged_with_the_creep_into_it(paths):
 
 
 def test_the_visit_row_counts_stops_and_ends_on_park(paths):
-  m, idx, live, posts, _, log = paths
+  m, idx, live, posts, _, log, bays = paths
   write_index(idx)
   m.update(Gps(), CS(), 2.2, now=1000.0)
   m.update(Gps(), CS(), 2.2, now=1001.6)
@@ -218,3 +220,75 @@ def test_the_visit_row_counts_stops_and_ends_on_park(paths):
   r = rows(log)
   assert [x["kind"] for x in r] == ["stop", "visit"]
   assert r[1]["reason"] == "parked" and r[1]["stops"] == 1 and r[1]["dist_m"] > 5
+
+
+def write_bays(path, lat=LAT, lon=LON, axis=0.0, ident="a0b0"):
+  path.write_text(json.dumps({"v": 1, "bays": [{"id": ident, "area": 0, "lat": lat, "lon": lon,
+                                                "axis_deg": axis, "visits": 3}]}))
+
+
+def start(m, now=1000.0):
+  m.update(Gps(), CS(), 2.2, now=now)
+  assert m.update(Gps(), CS(), 2.2, now=now + 1.6)
+
+
+def test_cue_fires_once_at_his_learned_stop_point(paths):
+  m, idx, live, posts, _, log, bays = paths
+  write_index(idx)
+  write_bays(bays)
+  start(m)
+  # 3 m short of the point: nothing yet
+  m.update(Gps(LAT - 0.000027, LON), CS(), 1.34, now=1002.0)   # about 3 m south
+  assert m.cue is None
+  # at the point, creeping forward: one cue
+  m.update(Gps(), CS(), 1.34, now=1003.0)
+  assert m.cue is not None and m.cue[0] == "full_in" and m.cue[1]["bay"] == "a0b0"
+  m.cue = None
+  # still there a second later: no second cue for the same bay in this visit
+  m.update(Gps(), CS(), 1.34, now=1004.0)
+  assert m.cue is None
+
+
+def test_cue_rearms_after_he_moves_away_and_comes_back(paths):
+  m, idx, live, posts, _, log, bays = paths
+  write_index(idx)
+  write_bays(bays)
+  start(m)
+  m.update(Gps(), CS(), 1.34, now=1002.0)
+  assert m.cue is not None
+  m.cue = None
+  m.update(Gps(LAT - 0.00006, LON), CS(), 1.34, now=1003.0)     # 6 m away, re-arms
+  m.update(Gps(), CS(), 1.34, now=1004.0)
+  assert m.cue is not None
+
+
+def test_no_cue_when_facing_the_wrong_way(paths):
+  m, idx, live, posts, _, log, bays = paths
+  write_index(idx)
+  write_bays(bays, axis=90.0)
+
+  class G2(Gps):
+    bearingDeg = 0.0
+
+  start(m)
+  m.update(G2(), CS(), 1.34, now=1002.0)
+  assert m.cue is None
+
+
+def test_no_cue_without_a_bay_file(paths):
+  m, idx, live, posts, _, log, bays = paths
+  write_index(idx)
+  start(m)
+  m.update(Gps(), CS(), 1.34, now=1002.0)
+  assert m.cue is None
+
+
+def test_no_cue_while_stopped_or_at_speed(paths):
+  m, idx, live, posts, _, log, bays = paths
+  write_index(idx)
+  write_bays(bays)
+  start(m)
+  m.update(Gps(), CS(), 0.0, now=1002.0)
+  assert m.cue is None
+  m.update(Gps(), CS(), 5.0, now=1003.0)      # 11 mph
+  assert m.cue is None

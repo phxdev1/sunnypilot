@@ -45,6 +45,9 @@ SLOTS = {
   "trouble_spot": ("canopyTroubleSpot", "prompt_single_high.wav"),
   # A corner where he keeps taking over: a chime, then Zia "Your turn.", and steering hands that turn back.
   "your_turn": ("canopyCornerHandBack", "prompt_single_high.wav"),
+  # Lot mode, nose at the point he reached last time in this bay: one short chime, no voice yet. The
+  # stock fallback is that chime, so this works before any custom file is on the comma.
+  "lot_full": ("canopyLotFull", "prompt_single_high.wav"),
 }
 
 

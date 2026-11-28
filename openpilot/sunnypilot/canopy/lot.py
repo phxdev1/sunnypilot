@@ -40,6 +40,12 @@ LOG_PATH = "/data/canopy/lot_parks.jsonl"   # every stop and every visit, for th
 STOP_MPH = 0.7        # under this for STOP_HOLD_S is a stop, which is what a finished pull-in looks like
 STOP_HOLD_S = 2.0
 
+BAYS_PATH = "/data/canopy/lot_bays.json"   # places he has parked twice, from lotcam/bays.py
+CUE_RADIUS_M = 1.5    # within this of a bay's learned stop point he is as far in as he was last time
+CUE_REARM_M = 4.0     # back this far from it and the cue is armed again
+CUE_ALIGN_DEG = 35.0
+CUE_MAX_MPH = 8.0
+
 
 def point_in_poly(flat, lat: float, lon: float) -> bool:
   """Ray cast against a flat [lon_e5, lat_e5, ...] ring that is closed (first point repeated)."""
@@ -59,6 +65,17 @@ def point_in_poly(flat, lat: float, lon: float) -> bool:
 def cell_key(idx: dict, lat: float, lon: float) -> str:
   d = idx["cell_deg"]
   return f"{math.floor(lon / d)},{math.floor(lat / d)}"
+
+
+def metres(lat1, lon1, lat2, lon2) -> float:
+  p1, p2 = math.radians(lat1), math.radians(lat2)
+  dp, dl = p2 - p1, math.radians(lon2 - lon1)
+  a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+  return 2 * 6371000.0 * math.asin(math.sqrt(a))
+
+
+def bearing_diff(a, b) -> float:
+  return abs((a - b + 180.0) % 360.0 - 180.0)
 
 
 def area_at(idx: dict, lat: float, lon: float):
@@ -86,8 +103,9 @@ def _gear(car_state) -> str:
 
 class LotMode:
   def __init__(self, path: str = INDEX_PATH, post=banner.post, clear=banner.clear, live_path: str | None = LIVE_PATH,
-               log_path: str | None = LOG_PATH):
+               log_path: str | None = LOG_PATH, bays_path: str | None = BAYS_PATH):
     self.path = path
+    self.bays_path = bays_path
     self.live_path = live_path
     self._post, self._clear = post, clear
     self.idx = None
@@ -100,6 +118,10 @@ class LotMode:
     self._live_t = -1e9
     self._last_post = -1e9
     self.log_path = log_path
+    self.bays = None
+    self._bays_t = -1e9
+    self.cued = set()
+    self.cue = None       # ("full_in", {...}) once per bay per visit, for the caller to play
     self.travel = 0.0
     self.stops = 0
     self.steer_max = 0.0
@@ -133,6 +155,44 @@ class LotMode:
       os.replace(tmp, self.live_path)
     except OSError:
       pass
+
+  def _load_bays(self, now, mph):
+    """His own bays, loaded once. Missing or bad file means no cue, never a failure."""
+    if self.bays is not None or self.bays_path is None or mph >= LOAD_MPH or now - self._bays_t < INDEX_RETRY_S:
+      return
+    self._bays_t = now
+    bays = []
+    try:
+      with open(self.bays_path) as f:
+        d = json.load(f)
+      for b in (d.get("bays") or []) if isinstance(d, dict) else ():
+        try:
+          bays.append({"id": str(b["id"]), "lat": float(b["lat"]), "lon": float(b["lon"]),
+                       "axis": None if b.get("axis_deg") is None else float(b["axis_deg"])})
+        except (KeyError, TypeError, ValueError):
+          continue
+    except (OSError, ValueError, TypeError, AttributeError):
+      bays = []
+    self.bays = bays
+
+  def _cue_check(self, gps, mph, v_ego):
+    """Fire once per bay when the nose reaches where he stopped last time in that bay."""
+    if not self.bays or mph >= CUE_MAX_MPH or v_ego < 0.2:
+      return
+    lat, lon = gps.latitude, gps.longitude
+    for b in self.bays:
+      d = metres(lat, lon, b["lat"], b["lon"])
+      if d > CUE_REARM_M:
+        self.cued.discard(b["id"])
+        continue
+      if d > CUE_RADIUS_M or b["id"] in self.cued:
+        continue
+      brg = getattr(gps, "bearingDeg", None)
+      if b["axis"] is not None and brg is not None and bearing_diff(float(brg), b["axis"]) > CUE_ALIGN_DEG:
+        continue
+      self.cued.add(b["id"])
+      self.cue = ("full_in", {"bay": b["id"], "mph": round(mph, 1), "dist_m": round(d, 2)})
+      return
 
   def _log(self, row: dict) -> None:
     """Append one row to the lot log. Coordinates are his own driving, the same as the drives keep."""
@@ -175,6 +235,7 @@ class LotMode:
       return False
 
     self._load(now, mph)
+    self._load_bays(now, mph)
     if self.idx is None:
       return False
 
@@ -194,6 +255,8 @@ class LotMode:
       self._last_now = now
       self._stop_since = None
       self._stop_logged = False
+      self.cued.clear()
+      self.cue = None
       self._post(SOURCE, TEXT, "lot", BANNER_TIMEOUT_S)
       self._last_post = now
       self.last_event = ("start", {"mph": round(mph, 1), "area": here, "wall": round(wall, 1)})
@@ -222,11 +285,13 @@ class LotMode:
         self._log({"kind": "stop", "wall": round(wall, 1), "area": self.area, "mph": round(mph, 1),
                    "travel_m": round(self.travel, 1), "secs": round(now - self.started_at, 1),
                    "steer_max_deg": round(self.steer_max, 1),
+                   "bearing": None if getattr(gps, "bearingDeg", None) is None else round(float(gps.bearingDeg), 1),
                    "lat": round(gps.latitude, 6), "lon": round(gps.longitude, 6)})
         self.travel = 0.0
     else:
       self._stop_since = None
       self._stop_logged = False
+    self._cue_check(gps, mph, v_ego)
     self._live(now, wall, active=True, mph=round(mph, 1), gear=gear, secs=round(now - self.started_at, 1))
     if gear == "park":
       self._end("parked", now, wall, gps)

@@ -336,6 +336,15 @@ EVENTS_SP: dict[int, dict[str, Alert | AlertCallbackType]] = {
       Priority.MID, VisualAlert.none, AudibleAlertSP.canopyCornerHandBack, 3.),
   },
 
+  # Lot mode: the nose reached the point he stopped at last time in this bay. One chime, no words.
+  EventNameSP.canopyLotFull: {
+    ET.PERMANENT: Alert(
+      "",
+      "",
+      AlertStatus.normal, AlertSize.none,
+      Priority.MID, VisualAlert.none, AudibleAlertSP.canopyLotFull, 1.6),
+  },
+
   EventNameSP.canopyMergeRight: {
     ET.PERMANENT: Alert(
       "",

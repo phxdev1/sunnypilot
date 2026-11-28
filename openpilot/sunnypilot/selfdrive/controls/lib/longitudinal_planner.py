@@ -132,6 +132,12 @@ class LongitudinalPlannerSP:
       if self.lot.update(sm[self.resolver._gps_location_service], CS, CS.vEgo) and self.lot.last_event:
         kind, info = self.lot.last_event
         cloudlog.event(f"canopy_lot_{kind}", **info)
+      if self.lot.cue is not None:
+        # He is as far into this bay as he was the last time he parked here: one chime, no words.
+        cue, info = self.lot.cue
+        self.lot.cue = None
+        cloudlog.event("canopy_lot_cue", cue=cue, **info)
+        self.events_sp.add(custom.OnroadEventSP.EventName.canopyLotFull)
     except Exception:
       cloudlog.exception("canopy lot banner failed")
 
