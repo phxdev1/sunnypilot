@@ -106,6 +106,7 @@ _wave = {"last": None, "t": 0.0}
 SIGNAL_BUS_S = 3.0  # the read goes to the bus on every state change and at most this often
 CARS_HZ = 2.0       # the cars layer: often enough that they glide, rare enough to cost nothing on LTE
 _cars = {"t": 0.0}
+_LIGHT = {"on": False, "err": None, "reads": 0, "state": None, "lamp": None}
 
 _params_cache = {"mtime": None, "data": None}
 
@@ -207,6 +208,45 @@ def publish_cars(sm, now):
     canopy_bus.bus().publish("cars", {"cars": cars}, key="ahead")
   except Exception:
     pass  # display only
+
+
+def start_light_probe():
+  """Read the lamps in the wide road camera and publish the colour (canopy/light_probe.py).
+
+  This is the producer signal_color.py never had: without it the colour read is a module nobody feeds,
+  which is why the map can only show a predicted light. Display only, and nothing acts on it: red_light
+  keeps its green suppression off until the read earns it. /data/canopy/light_probe_off turns it off.
+  """
+  if _LIGHT["on"] or os.path.exists("/data/canopy/light_probe_off"):
+    return
+  _LIGHT["on"] = True
+
+  def run():
+    try:
+      from openpilot.cereal import messaging
+      from openpilot.sunnypilot.canopy import light_probe
+
+      vipc = messaging.VisionIpcClient("cameraWideRoad", messaging.VisionIpcConfig.DEFAULT)
+      buf = messaging.VisionBuf()
+      probe = light_probe.Probe()
+      while True:
+        if not vipc.recv(buf=buf):
+          time.sleep(0.05)
+          continue
+        img = light_probe._bgr(buf)
+        if img is None:
+          continue
+        cur = _last.get("frame") or {}
+        ev = probe.feed(img, cur.get("signal"))
+        if ev is not None:
+          _LIGHT["reads"] = probe.reads
+          _LIGHT["state"] = ev["state"]
+          _LIGHT["lamp"] = ev["m"]
+    except Exception as e:  # a display read must never take the stream down
+      _LIGHT["err"] = type(e).__name__
+      _LIGHT["on"] = False
+
+  threading.Thread(target=run, daemon=True, name="canopy-light-probe").start()
 
 
 def cue_sound(slot: str) -> str:
@@ -846,6 +886,7 @@ def main():
     pass
   threading.Thread(target=pump, daemon=True).start()
   threading.Thread(target=lookahead_loop, daemon=True).start()
+  start_light_probe()  # the colour read: wide camera in, signal_color event out
   srv = ThreadingHTTPServer(("127.0.0.1", PORT), H)
   srv.daemon_threads = True
   srv.serve_forever()
