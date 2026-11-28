@@ -61,6 +61,7 @@ Turn it off without a rebuild: touch /data/canopy/hud_off (checked every second)
 The local Look Ahead thread stops on its own flag too, /data/canopy/lookahead_off, and offroad.
 """
 import json
+import math
 import os
 import queue
 import threading
@@ -73,6 +74,7 @@ from openpilot.common.params import Params
 
 from openpilot.sunnypilot.canopy import banner
 from openpilot.sunnypilot.canopy import bus as canopy_bus
+from openpilot.sunnypilot.canopy import cars as cars_map
 from openpilot.sunnypilot.canopy import green_wave
 from openpilot.sunnypilot.canopy import heads as canopy_heads
 from openpilot.sunnypilot.canopy import leadkind
@@ -101,6 +103,8 @@ _la = {"view": None, "t": 0.0, "err": None, "n": 0}
 _sig = {"obj": None, "state": None, "t": 0.0, "key": None}
 _wave = {"last": None, "t": 0.0}
 SIGNAL_BUS_S = 3.0  # the read goes to the bus on every state change and at most this often
+CARS_HZ = 2.0       # the cars layer: often enough that they glide, rare enough to cost nothing on LTE
+_cars = {"t": 0.0}
 
 _params_cache = {"mtime": None, "data": None}
 
@@ -172,6 +176,36 @@ def publish_signal(sig, now):
     return
   _sig["state"], _sig["t"] = sig["state"], now
   canopy_bus.bus().publish("signal", sig, key="ahead")
+
+
+def publish_cars(sm, now):
+  """The cars the model can see, on the bus at CARS_HZ, for the head unit's map (zio draws them as boxes).
+
+  Absolute positions from the car's own fix: nothing leaves the car except where traffic is. Display only,
+  nothing drives from it, and a car is simply absent when the model loses it."""
+  if now - _cars["t"] < 1.0 / CARS_HZ:
+    return
+  _cars["t"] = now
+  try:
+    g = sm[_GPS] if sm.recv_frame[_GPS] > 0 and sm[_GPS].hasFix else None
+    if g is None:
+      return
+    leads = [(float(l.x[0]), float(l.y[0]), float(l.v[0]) if len(l.v) else 0.0)
+             for l in sm["modelV2"].leadsV3 if float(l.prob) > 0.4]
+    placed = cars_map.car_positions(leads, g.latitude, g.longitude, g.bearingDeg)
+    # the lead's body type, when the classifier has one: that is what makes a van draw as a van
+    try:
+      lo = sm["radarState"].leadOne
+      info = _lk["obj"].current() if _lk["obj"] is not None else None
+      if lo.present and info:
+        placed = cars_map.with_body(placed, leads, float(lo.dRel), float(lo.yRel),
+                                    info.get("kind"), info.get("kind_conf"))
+    except Exception:
+      pass
+    cars = placed
+    canopy_bus.bus().publish("cars", {"cars": cars}, key="ahead")
+  except Exception:
+    pass  # display only
 
 
 def cue_sound(slot: str) -> str:
@@ -637,6 +671,7 @@ def pump():
       publish_signal(cur.get("signal"), now)  # the read goes to Forge whether or not anyone is watching locally
     except Exception:
       pass
+    publish_cars(sm, now)
     if _clients_hud and hud_due(_hud_sent, cur, now):
       _hud_sent["frame"], _hud_sent["t"] = cur, now
       publish(_clients_hud, json.dumps(cur, separators=(",", ":")))
