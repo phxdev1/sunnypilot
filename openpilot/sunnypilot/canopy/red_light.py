@@ -20,6 +20,8 @@ import time
 
 from openpilot.common.constants import CV
 
+from openpilot.sunnypilot.canopy import signal_color
+
 SIGNALS_PATH = "/data/canopy/traffic_signals.json"
 CELL_DEG = 0.005       # grid cell for the signal index (~550 m)
 CROSS_M = 15.          # how far off our line the signal node may sit (GPS error, wide roads)
@@ -35,6 +37,13 @@ STOP_PAST_M = 15.
 STOP_HOLD_S = 1.0      # the model must want to stop this long before we chime (was 0.5)
 CHIME_MIN_DECEL = 0.8  # m/s^2: a plan that ends still moving must brake this hard to count for the chime
 STABLE_M = 15.         # the planned stop point may wander this much during the hold, or the hold restarts
+# The colour read (canopy/signal_color.py) is subscribed below but does NOT change the chime
+# yet. A green read would suppress a warning, and the measured colour model calls 3 of 231 red
+# lights green; losing a red-light warning to a 3 percent read is a worse trade than an extra
+# chime. It is stamped on the object and logged so a shadow run can compare it against the plan
+# before SUPPRESS_ON_GREEN is ever turned on.
+SUPPRESS_ON_GREEN = False
+GREEN_CONF = 0.75     # only a confident green may ever suppress, after the shadow run
 # Nov 26: 5 of 7 red reads on the lap were wrong (the car went through). Reads that only extrapolate a
 # gentle slow-down, or flicker on for a frame or two, were the cheap ones to cut, so the chime now
 # needs a firm or finished stop in the plan, held steady for a full second. Still advisory only.
@@ -127,11 +136,13 @@ class RedLight:
     self._stop_at0 = None
     self._chimed = None
     self._last_chime = -1e9
+    self.colour = None       # the color read for this signal, when there is one (shadow)
 
   def update(self, gps, model, car_state, lead, v_ego: float, now: float | None = None) -> bool:
     """True once when the warning should chime. lead: radarState.leadOne or None."""
     now = time.monotonic() if now is None else now
     self.signal = None
+    self.colour = None
     hit = None
     cruise_on = bool(getattr(getattr(car_state, "cruiseState", None), "enabled", False))
     if (gps is not None and getattr(gps, "hasFix", True) and cruise_on and v_ego * CV.MS_TO_MPH >= MIN_MPH
@@ -151,6 +162,11 @@ class RedLight:
     stop_shift = v_ego * (now - self._stop_since) if self._stop_since is not None else 0.
 
     self.signal, self.distance = hit
+    self.colour = signal_color.for_signal(self.distance)
+    if (SUPPRESS_ON_GREEN and self.colour is not None and self.colour["state"] == "green"
+        and float(self.colour["conf"]) >= GREEN_CONF):
+      self._stop_since = None
+      return False
     stop_at = plan_stop_point(model, CHIME_MIN_DECEL)
     if stop_at is None or not (self.distance - STOP_BEFORE_M <= stop_at <= self.distance + STOP_PAST_M):
       self._stop_since = None

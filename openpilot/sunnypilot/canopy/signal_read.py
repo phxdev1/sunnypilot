@@ -18,6 +18,7 @@ it as a detection, over the top of its prediction.
 """
 import time
 
+from openpilot.sunnypilot.canopy import signal_color
 from openpilot.sunnypilot.canopy.red_light import STOP_BEFORE_M, STOP_PAST_M, TrafficSignals, stop_point
 
 MS_TO_MPH = 2.23694
@@ -33,6 +34,7 @@ RED_PLAN = 0.55         # the plan stops at the line, still rolling
 RED_STOP = 0.8          # standing still inside the window
 GREEN_STOP = 0.7        # standing at the line and the plan opens
 GREEN_ROLL = 0.5        # rolling through at speed (clears a camera-detection bar of 0.5)
+COLOUR_CONF = 0.6       # a lamp read this confident is a detection, not a guess
 
 
 class SignalRead:
@@ -84,6 +86,16 @@ class SignalRead:
       self.state, self.conf = "unknown", 0.0
       return self._out(along)
 
+    # A lamp read outranks a plan that has not committed: it is why the cabin can show green
+    # while the plan is still opening past the line. This is display only, and the read is
+    # tested for age, confidence and distance in for_signal, so a red still wins when the
+    # colour has nothing to say.
+    ev = signal_color.for_signal(along, COLOUR_CONF)
+    if ev is not None:
+      self.state, self.conf = ev["state"], float(ev["conf"])
+      self._cand, self._cand_since, self._stop_since = None, None, None
+      return self._out(along, src="colour")
+
     if v_ego < STANDSTILL_V:
       if self._stop_since is None:
         self._stop_since = now
@@ -102,7 +114,7 @@ class SignalRead:
         self.state, self.conf = self._cand
     return self._out(along)
 
-  def _out(self, along):
+  def _out(self, along, src="plan"):
     lat = lon = None
     try:
       lat, lon = self.signals.signals[self.signal]
@@ -110,4 +122,4 @@ class SignalRead:
       pass
     return {"m": round(float(along), 1), "state": self.state, "conf": round(float(self.conf), 2),
             "lat": None if lat is None else round(float(lat), 5),
-            "lon": None if lon is None else round(float(lon), 5)}
+            "lon": None if lon is None else round(float(lon), 5), "src": src}
