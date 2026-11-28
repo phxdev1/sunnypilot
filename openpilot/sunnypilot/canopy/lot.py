@@ -1,0 +1,188 @@
+"""Canopy lot parking: know when he is in a parking lot, show it, log it.
+
+Shadow only. Nothing here steers, brakes or presses a button. It puts "Lot mode" on the comma
+screen in purple (canopy/banner.py; the path turns to purple dots, mici/onroad/canopy_mode.py) and
+logs each visit, so a parking planner has a place to start from what he does.
+
+Starts when all hold for START_HOLD_S:
+  in Drive, under MAX_MPH, inside a mapped parking area.
+Ends on Park (parked), when he drives off (outside the area for OUT_HOLD_S, or over EXIT_MPH), and
+Reverse ends it at once (Mark, Nov 26: no blind reverse parking; garage and lot modes are
+forward-only, nose-in). Lot mode never releases steering: that is home garage only.
+
+The area test is a point in polygon against a small index built on Forge from the OSM parking
+layer (/opt/leaf-can/lotcam/build_index.py) and copied to the comma as /data/canopy/lot_index.json.
+No index file, no banner. Nothing here stores a coordinate beyond the polygon id.
+"""
+import json
+import math
+import os
+import time
+
+from openpilot.sunnypilot.canopy import banner
+
+INDEX_PATH = "/data/canopy/lot_index.json"
+SOURCE = "lot"
+TEXT = "Lot mode"
+MS_TO_MPH = 2.23694
+
+MAX_MPH = 12.0        # slow enough to be looking for a space, not driving past the lot
+EXIT_MPH = 18.0       # past this he is back on the road
+LOAD_MPH = 20.0       # only parse the index this slow, so it never stalls the planner on a freeway
+START_HOLD_S = 1.5
+OUT_HOLD_S = 2.0
+INDEX_RETRY_S = 30.0
+BANNER_TIMEOUT_S = 30.0
+REFRESH_S = 20.0
+LIVE_HZ = 2.0
+LIVE_PATH = os.path.join(banner.BANNER_DIR, "lot_live.json")
+
+
+def point_in_poly(flat, lat: float, lon: float) -> bool:
+  """Ray cast against a flat [lon_e5, lat_e5, ...] ring that is closed (first point repeated)."""
+  inside = False
+  n = len(flat) // 2
+  x, y = lon * 1e5, lat * 1e5
+  j = n - 1
+  for i in range(n):
+    xi, yi = flat[2 * i], flat[2 * i + 1]
+    xj, yj = flat[2 * j], flat[2 * j + 1]
+    if (yi > y) != (yj > y) and x < xi + (y - yi) * (xj - xi) / (yj - yi):
+      inside = not inside
+    j = i
+  return inside
+
+
+def cell_key(idx: dict, lat: float, lon: float) -> str:
+  d = idx["cell_deg"]
+  return f"{math.floor(lon / d)},{math.floor(lat / d)}"
+
+
+def area_at(idx: dict, lat: float, lon: float):
+  """The polygon id of the parking area containing the point, or None. Never raises."""
+  try:
+    polys = idx["polys"]
+    for pid in idx["cells"].get(cell_key(idx, lat, lon), ()):
+      if 0 <= pid < len(polys) and point_in_poly(polys[pid], lat, lon):
+        return pid
+  except (KeyError, TypeError, ValueError, IndexError):
+    pass
+  return None
+
+
+def inside(idx: dict, lat: float, lon: float) -> bool:
+  return area_at(idx, lat, lon) is not None
+
+
+def _gear(car_state) -> str:
+  try:
+    return str(car_state.gearShifter)
+  except Exception:
+    return "unknown"
+
+
+class LotMode:
+  def __init__(self, path: str = INDEX_PATH, post=banner.post, clear=banner.clear, live_path: str | None = LIVE_PATH):
+    self.path = path
+    self.live_path = live_path
+    self._post, self._clear = post, clear
+    self.idx = None
+    self._idx_t = -1e9
+    self.active = False
+    self.started_at = None
+    self.area = None
+    self._cand_since = None
+    self._out_since = None
+    self._live_t = -1e9
+    self._last_post = -1e9
+    self.last_event = None  # ("start" | "end", dict) for the caller to log
+
+  def _load(self, now, mph):
+    if self.idx is not None or mph >= LOAD_MPH or now - self._idx_t < INDEX_RETRY_S:
+      return
+    self._idx_t = now
+    try:
+      with open(self.path) as f:
+        d = json.load(f)
+      if isinstance(d, dict) and isinstance(d.get("polys"), list) and isinstance(d.get("cells"), dict):
+        self.idx = {"cell_deg": float(d.get("cell_deg", 0.01)), "polys": d["polys"], "cells": d["cells"]}
+    except (OSError, ValueError, TypeError):
+      self.idx = None
+
+  def _live(self, now, wall, force=False, **state):
+    """Live lot state for the car screen (hudd sends it as "lot" events). No coordinates."""
+    if self.live_path is None or (not force and now - self._live_t < 1.0 / LIVE_HZ):
+      return
+    self._live_t = now
+    try:
+      os.makedirs(os.path.dirname(self.live_path), exist_ok=True)
+      tmp = self.live_path + ".tmp"
+      with open(tmp, "w") as f:
+        json.dump(dict(state, t=round(wall, 2)), f, separators=(",", ":"))
+      os.replace(tmp, self.live_path)
+    except OSError:
+      pass
+
+  def _end(self, reason, now, wall):
+    self.active = False
+    self._cand_since = self._out_since = None
+    self._clear(SOURCE)
+    self._live(now, wall, force=True, active=False, reason=reason)
+    self.last_event = ("end", {"reason": reason, "secs": round(now - (self.started_at or now), 1),
+                               "area": self.area, "wall": round(wall, 1)})
+    self.area = None
+
+  def update(self, gps, car_state, v_ego: float, now: float | None = None, wall: float | None = None) -> bool:
+    """Returns True on the frame a start or an end happened (see last_event)."""
+    now = time.monotonic() if now is None else now
+    wall = time.time() if wall is None else wall
+    self.last_event = None
+    mph = v_ego * MS_TO_MPH
+    gear = _gear(car_state)
+    if self.active and gear == "reverse":  # forward-only: Reverse ends it, GPS or not
+      self._end("reverse", now, wall)
+      return True
+
+    if gps is None or not getattr(gps, "hasFix", True):
+      return False
+
+    self._load(now, mph)
+    if self.idx is None:
+      return False
+
+    here = area_at(self.idx, gps.latitude, gps.longitude)
+
+    if not self.active:
+      if gear != "drive" or mph >= MAX_MPH or here is None:
+        self._cand_since = None
+        return False
+      if self._cand_since is None:
+        self._cand_since = now
+      if now - self._cand_since < START_HOLD_S:
+        return False
+      self.active, self.started_at, self.area = True, now, here
+      self._out_since = None
+      self._post(SOURCE, TEXT, "lot", BANNER_TIMEOUT_S)
+      self._last_post = now
+      self.last_event = ("start", {"mph": round(mph, 1), "area": here, "wall": round(wall, 1)})
+      self._live(now, wall, force=True, active=True, mph=round(mph, 1), gear=gear, secs=0.0)
+      return True
+
+    if here is not None:
+      self._out_since = None
+    else:
+      self._out_since = self._out_since or now
+    self._live(now, wall, active=True, mph=round(mph, 1), gear=gear, secs=round(now - self.started_at, 1))
+    if gear == "park":
+      self._end("parked", now, wall)
+      return True
+    if mph > EXIT_MPH:
+      self._end("drove_off", now, wall)
+      return True
+    if self._out_since is not None and now - self._out_since >= OUT_HOLD_S:
+      self._end("left_lot", now, wall)
+      return True
+    if now - self._last_post >= REFRESH_S:
+      self._post(SOURCE, TEXT, "lot", BANNER_TIMEOUT_S)
+      self._last_post = now
+    return False

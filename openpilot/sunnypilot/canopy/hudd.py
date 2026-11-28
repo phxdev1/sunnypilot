@@ -37,6 +37,7 @@ the tailnet and nowhere else (not from the LTE side, not from home Wi-Fi).
                 Answers {"ok", "head_id"}. Staging only: it never touches active/, so nothing live changes.
    GET /heads   the decision heads on disk: live, shadow, staged, last_good and bad ids (canopy/heads.py).
   GET /garage  live garage parking state (also on /events as {"type": "garage", ...}, 2/s
+  GET /lot     live lot parking state (also on /events as {"type": "lot", ...}), same shape
                at most while parking, one final {"active": false, "reason"} at the end).
   /events also carries {"type": "cue", "slot", "sound": "custom"|"stock"|"silent", "played", "mph",
                "text", "lead_m"} each time a Canopy prompt fires, so Zia can speak only when the
@@ -193,31 +194,49 @@ _last = {"frame": None, "t": 0.0}
 _lead = {"state": False, "since": None}
 _banner = {"mtime": None, "last": None}
 _garage = {"mtime": None}
+_lot = {"mtime": None}
 _voice = {"mtime": None}
 GARAGE_LIVE = os.path.join(banner.BANNER_DIR, "garage_live.json")
+LOT_LIVE = os.path.join(banner.BANNER_DIR, "lot_live.json")
 
 
-def garage_state():
+def _live_state(path):
   try:
-    with open(GARAGE_LIVE) as f:
+    with open(path) as f:
       return json.load(f)
   except (OSError, ValueError):
     return None
 
 
-def garage_event():
-  """One "garage" event each time the live parking state changes (at most 2 a second)."""
+def garage_state():
+  return _live_state(GARAGE_LIVE)
+
+
+def lot_state():
+  return _live_state(LOT_LIVE)
+
+
+def _live_event(path, box, kind):
+  """One event each time a live parking state changes (at most 2 a second)."""
   try:
-    m = os.path.getmtime(GARAGE_LIVE)
+    m = os.path.getmtime(path)
   except OSError:
     return None
-  if m == _garage["mtime"]:
+  if m == box["mtime"]:
     return None
-  _garage["mtime"] = m
-  st = garage_state()
+  box["mtime"] = m
+  st = _live_state(path)
   if st is None:
     return None
-  return json.dumps(dict(st, type="garage", params=params_snapshot()), separators=(",", ":"))
+  return json.dumps(dict(st, type=kind, params=params_snapshot()), separators=(",", ":"))
+
+
+def garage_event():
+  return _live_event(GARAGE_LIVE, _garage, "garage")
+
+
+def lot_event():
+  return _live_event(LOT_LIVE, _lot, "lot")
 
 
 def voice_event():
@@ -592,7 +611,7 @@ def pump():
       next_banner = time.monotonic() + 0.5
       if _clients_ev and not os.path.exists(OFF_FLAG):
         try:
-          for ev in (banner_event(), garage_event(), voice_event()):
+          for ev in (banner_event(), garage_event(), lot_event(), voice_event()):
             if ev:
               publish(_clients_ev, ev)
         except Exception:
@@ -741,6 +760,8 @@ class H(BaseHTTPRequestHandler):
       return self._json(200, {"banner": banner.current()})
     if path == "/garage":
       return self._json(200, {"garage": garage_state()})
+    if path == "/lot":
+      return self._json(200, {"lot": lot_state()})
     if path == "/lookahead":
       return self._json(200, {"lookahead": _la["view"],
                               "age_s": round(time.monotonic() - _la["t"], 1) if _la["view"] else None,

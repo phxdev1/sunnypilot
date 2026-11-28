@@ -21,6 +21,7 @@ from openpilot.sunnypilot.canopy.move_over import MoveOver
 from openpilot.sunnypilot.canopy.lane_drop import LaneDrop
 from openpilot.sunnypilot.canopy.red_light import RedLight
 from openpilot.sunnypilot.canopy.garage import GaragePark
+from openpilot.sunnypilot.canopy.lot import LotMode
 from openpilot.sunnypilot.canopy.auto_resume import AutoResumeShadow
 from openpilot.sunnypilot.canopy.lane_hold import LaneHold
 from openpilot.sunnypilot.canopy.trouble_spot import TroubleSpots
@@ -45,6 +46,7 @@ class LongitudinalPlannerSP:
     self.lane_hold = LaneHold()
     self.red_light = RedLight()
     self.garage = GaragePark()
+    self.lot = LotMode()
     self.auto_resume = AutoResumeShadow()
     self.trouble = TroubleSpots()
     self.corner = CornerJudge()
@@ -123,6 +125,15 @@ class LongitudinalPlannerSP:
                            else custom.OnroadEventSP.EventName.canopyGarageEnd)
     except Exception:
       cloudlog.exception("canopy garage banner failed")
+
+    # Canopy: in a parking lot: purple banner and dotted path on the comma screen, logged as a visit
+    # (Reverse ends it at once, Park is a park). Shadow only: nothing steers.
+    try:
+      if self.lot.update(sm[self.resolver._gps_location_service], CS, CS.vEgo) and self.lot.last_event:
+        kind, info = self.lot.last_event
+        cloudlog.event(f"canopy_lot_{kind}", **info)
+    except Exception:
+      cloudlog.exception("canopy lot banner failed")
 
     # Canopy: auto-resume from a stop, SHADOW ONLY. Logs where it would press RES (car ahead pulled
     # away, engaged, no pedals) and each green light read, next to when he actually moved off.
