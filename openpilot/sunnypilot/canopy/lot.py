@@ -36,6 +36,9 @@ BANNER_TIMEOUT_S = 30.0
 REFRESH_S = 20.0
 LIVE_HZ = 2.0
 LIVE_PATH = os.path.join(banner.BANNER_DIR, "lot_live.json")
+LOG_PATH = "/data/canopy/lot_parks.jsonl"   # every stop and every visit, for the bay lanes on Forge
+STOP_MPH = 0.7        # under this for STOP_HOLD_S is a stop, which is what a finished pull-in looks like
+STOP_HOLD_S = 2.0
 
 
 def point_in_poly(flat, lat: float, lon: float) -> bool:
@@ -82,7 +85,8 @@ def _gear(car_state) -> str:
 
 
 class LotMode:
-  def __init__(self, path: str = INDEX_PATH, post=banner.post, clear=banner.clear, live_path: str | None = LIVE_PATH):
+  def __init__(self, path: str = INDEX_PATH, post=banner.post, clear=banner.clear, live_path: str | None = LIVE_PATH,
+               log_path: str | None = LOG_PATH):
     self.path = path
     self.live_path = live_path
     self._post, self._clear = post, clear
@@ -95,6 +99,13 @@ class LotMode:
     self._out_since = None
     self._live_t = -1e9
     self._last_post = -1e9
+    self.log_path = log_path
+    self.travel = 0.0
+    self.stops = 0
+    self.steer_max = 0.0
+    self._last_now = None
+    self._stop_since = None
+    self._stop_logged = False
     self.last_event = None  # ("start" | "end", dict) for the caller to log
 
   def _load(self, now, mph):
@@ -123,9 +134,26 @@ class LotMode:
     except OSError:
       pass
 
-  def _end(self, reason, now, wall):
+  def _log(self, row: dict) -> None:
+    """Append one row to the lot log. Coordinates are his own driving, the same as the drives keep."""
+    if self.log_path is None:
+      return
+    try:
+      os.makedirs(os.path.dirname(self.log_path), exist_ok=True)
+      with open(self.log_path, "a") as f:
+        f.write(json.dumps(row, separators=(",", ":")) + "\n")
+    except OSError:
+      pass
+
+  def _end(self, reason, now, wall, gps=None):
     self.active = False
     self._cand_since = self._out_since = None
+    if self.started_at is not None:
+      self._log({"kind": "visit", "wall": round(wall, 1), "area": self.area, "reason": reason,
+                 "secs": round(now - self.started_at, 1), "dist_m": round(self.total, 1),
+                 "stops": self.stops, "steer_max_deg": round(self.steer_max, 1),
+                 "lat": None if gps is None else round(gps.latitude, 6),
+                 "lon": None if gps is None else round(gps.longitude, 6)})
     self._clear(SOURCE)
     self._live(now, wall, force=True, active=False, reason=reason)
     self.last_event = ("end", {"reason": reason, "secs": round(now - (self.started_at or now), 1),
@@ -162,6 +190,10 @@ class LotMode:
         return False
       self.active, self.started_at, self.area = True, now, here
       self._out_since = None
+      self.travel = self.total = self.stops = self.steer_max = 0.0
+      self._last_now = now
+      self._stop_since = None
+      self._stop_logged = False
       self._post(SOURCE, TEXT, "lot", BANNER_TIMEOUT_S)
       self._last_post = now
       self.last_event = ("start", {"mph": round(mph, 1), "area": here, "wall": round(wall, 1)})
@@ -172,15 +204,38 @@ class LotMode:
       self._out_since = None
     else:
       self._out_since = self._out_since or now
+    dt = 0.0 if self._last_now is None else max(0.0, now - self._last_now)
+    self._last_now = now
+    self.travel += max(0.0, v_ego) * dt
+    self.total += max(0.0, v_ego) * dt
+    try:
+      self.steer_max = max(self.steer_max, abs(float(getattr(car_state, "steeringAngleDeg", 0.0) or 0.0)))
+    except (TypeError, ValueError):
+      pass
+    if mph < STOP_MPH:
+      self._stop_since = self._stop_since or now
+      if not self._stop_logged and now - self._stop_since >= STOP_HOLD_S:
+        # A stop inside the lot is what a finished pull-in looks like: how far he crept since the
+        # last one is the bay depth for that bay, which the bay lanes on Forge build from.
+        self._stop_logged = True
+        self.stops += 1
+        self._log({"kind": "stop", "wall": round(wall, 1), "area": self.area, "mph": round(mph, 1),
+                   "travel_m": round(self.travel, 1), "secs": round(now - self.started_at, 1),
+                   "steer_max_deg": round(self.steer_max, 1),
+                   "lat": round(gps.latitude, 6), "lon": round(gps.longitude, 6)})
+        self.travel = 0.0
+    else:
+      self._stop_since = None
+      self._stop_logged = False
     self._live(now, wall, active=True, mph=round(mph, 1), gear=gear, secs=round(now - self.started_at, 1))
     if gear == "park":
-      self._end("parked", now, wall)
+      self._end("parked", now, wall, gps)
       return True
     if mph > EXIT_MPH:
-      self._end("drove_off", now, wall)
+      self._end("drove_off", now, wall, gps)
       return True
     if self._out_since is not None and now - self._out_since >= OUT_HOLD_S:
-      self._end("left_lot", now, wall)
+      self._end("left_lot", now, wall, gps)
       return True
     if now - self._last_post >= REFRESH_S:
       self._post(SOURCE, TEXT, "lot", BANNER_TIMEOUT_S)

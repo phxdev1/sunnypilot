@@ -45,6 +45,7 @@ class CS:
 def paths(tmp_path, monkeypatch):
   idx = tmp_path / "lot_index.json"
   live = tmp_path / "lot_live.json"
+  log = tmp_path / "lot_parks.jsonl"
   posts, clears = [], []
 
   def post(*a, **k):
@@ -55,8 +56,8 @@ def paths(tmp_path, monkeypatch):
     clears.append(source)
     return True
 
-  m = lot.LotMode(path=str(idx), post=post, clear=clear, live_path=str(live))
-  return m, idx, live, posts, clears
+  m = lot.LotMode(path=str(idx), post=post, clear=clear, live_path=str(live), log_path=str(log))
+  return m, idx, live, posts, clears, log
 
 
 def write_index(path, rings=()):
@@ -64,13 +65,13 @@ def write_index(path, rings=()):
 
 
 def test_no_index_starts_nothing(paths):
-  m, idx, live, posts, _ = paths
+  m, idx, live, posts, _, log = paths
   assert m.update(Gps(), CS(), 3.0, now=1000.0) is False
   assert not m.active and not posts and not live.exists()
 
 
 def test_corrupt_index_is_a_no_op(paths):
-  m, idx, live, posts, _ = paths
+  m, idx, live, posts, _, log = paths
   idx.write_text("{not json")
   assert m.update(Gps(), CS(), 3.0, now=1000.0) is False
   idx.write_text(json.dumps({"polys": "nope", "cells": {}}))
@@ -80,14 +81,14 @@ def test_corrupt_index_is_a_no_op(paths):
 
 
 def test_index_is_not_loaded_at_speed(paths):
-  m, idx, live, posts, _ = paths
+  m, idx, live, posts, _, log = paths
   write_index(idx)
   assert m.update(Gps(), CS(), 40.0, now=1000.0) is False
   assert m.idx is None
 
 
 def test_outside_the_lot_starts_nothing(paths):
-  m, idx, live, posts, _ = paths
+  m, idx, live, posts, _, log = paths
   write_index(idx)
   far = Gps(LAT + 0.05, LON + 0.05)
   for i in range(6):
@@ -96,7 +97,7 @@ def test_outside_the_lot_starts_nothing(paths):
 
 
 def test_needs_a_gps_fix(paths):
-  m, idx, live, posts, _ = paths
+  m, idx, live, posts, _, log = paths
   write_index(idx)
   for i in range(6):
     assert m.update(Gps(fix=False), CS(), 3.0, now=1000.0 + i * 0.5) is False
@@ -104,7 +105,7 @@ def test_needs_a_gps_fix(paths):
 
 
 def test_starts_only_in_drive(paths):
-  m, idx, live, posts, _ = paths
+  m, idx, live, posts, _, log = paths
   write_index(idx)
   for i in range(6):
     assert m.update(Gps(), CS("park"), 3.0, now=1000.0 + i * 0.5) is False
@@ -112,7 +113,7 @@ def test_starts_only_in_drive(paths):
 
 
 def test_starts_after_the_hold_and_shows_the_lot_banner(paths):
-  m, idx, live, posts, _ = paths
+  m, idx, live, posts, _, log = paths
   write_index(idx)
   assert m.update(Gps(), CS(), 3.0, now=1000.0) is False
   assert m.update(Gps(), CS(), 3.0, now=1001.0) is False   # inside the 1.5 s hold
@@ -126,7 +127,7 @@ def test_starts_after_the_hold_and_shows_the_lot_banner(paths):
 
 
 def test_reverse_ends_it_at_once(paths):
-  m, idx, live, posts, clears = paths
+  m, idx, live, posts, clears, log = paths
   write_index(idx)
   m.update(Gps(), CS(), 3.0, now=1000.0)
   assert m.update(Gps(), CS(), 3.0, now=1001.6)
@@ -136,7 +137,7 @@ def test_reverse_ends_it_at_once(paths):
 
 
 def test_park_ends_it(paths):
-  m, idx, live, posts, _ = paths
+  m, idx, live, posts, _, log = paths
   write_index(idx)
   m.update(Gps(), CS(), 3.0, now=1000.0)
   m.update(Gps(), CS(), 3.0, now=1001.6)
@@ -145,7 +146,7 @@ def test_park_ends_it(paths):
 
 
 def test_speed_over_the_exit_ends_it(paths):
-  m, idx, live, posts, _ = paths
+  m, idx, live, posts, _, log = paths
   write_index(idx)
   m.update(Gps(), CS(), 3.0, now=1000.0)
   m.update(Gps(), CS(), 3.0, now=1001.6)
@@ -154,7 +155,7 @@ def test_speed_over_the_exit_ends_it(paths):
 
 
 def test_leaving_the_area_ends_it_after_the_hold(paths):
-  m, idx, live, posts, _ = paths
+  m, idx, live, posts, _, log = paths
   write_index(idx)
   out = Gps(LAT + 0.05, LON + 0.05)
   m.update(Gps(), CS(), 3.0, now=1000.0)
@@ -166,7 +167,7 @@ def test_leaving_the_area_ends_it_after_the_hold(paths):
 
 
 def test_returning_inside_resets_the_out_timer(paths):
-  m, idx, live, posts, _ = paths
+  m, idx, live, posts, _, log = paths
   write_index(idx)
   out = Gps(LAT + 0.05, LON + 0.05)
   m.update(Gps(), CS(), 3.0, now=1000.0)
@@ -182,3 +183,38 @@ def test_point_in_poly_and_hole():
   # the test lot covers the whole square, so a point near its middle is in and one far out is not
   assert lot.point_in_poly(square(LAT, LON), LAT, LON)
   assert not lot.point_in_poly(square(LAT, LON), LAT + 0.01, LON + 0.01)
+
+
+def rows(log):
+  return [json.loads(line) for line in log.read_text().splitlines()]
+
+
+def test_a_stop_in_the_lot_is_logged_with_the_creep_into_it(paths):
+  m, idx, live, posts, _, log = paths
+  write_index(idx)
+  m.update(Gps(), CS(), 2.2, now=1000.0)
+  m.update(Gps(), CS(), 2.2, now=1001.6)                 # start
+  for i in range(1, 6):
+    m.update(Gps(), CS(), 2.2, now=1001.6 + i)           # 5 s of creep, about 11 m
+  for i in range(1, 4):
+    assert m.update(Gps(), CS(), 0.0, now=1007 + i) is False   # stopped, logged after 2 s
+  r = rows(log)
+  assert len(r) == 1 and r[0]["kind"] == "stop"
+  assert 9.0 < r[0]["travel_m"] < 13.0
+  assert r[0]["lat"] == pytest.approx(LAT) and r[0]["lon"] == pytest.approx(LON)
+  assert r[0]["area"] == 0
+
+
+def test_the_visit_row_counts_stops_and_ends_on_park(paths):
+  m, idx, live, posts, _, log = paths
+  write_index(idx)
+  m.update(Gps(), CS(), 2.2, now=1000.0)
+  m.update(Gps(), CS(), 2.2, now=1001.6)
+  for i in range(1, 4):
+    m.update(Gps(), CS(), 2.2, now=1001.6 + i)           # 3 s, about 6.6 m
+  for i in range(1, 4):
+    m.update(Gps(), CS(), 0.0, now=1006 + i)             # stop, logged
+  assert m.update(Gps(), CS("park"), 0.0, now=1010.0) is True
+  r = rows(log)
+  assert [x["kind"] for x in r] == ["stop", "visit"]
+  assert r[1]["reason"] == "parked" and r[1]["stops"] == 1 and r[1]["dist_m"] > 5
