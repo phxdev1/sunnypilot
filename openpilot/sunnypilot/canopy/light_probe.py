@@ -21,6 +21,7 @@ import cv2
 import numpy as np
 
 from openpilot.sunnypilot.canopy import light_colour
+from openpilot.sunnypilot.canopy import light_log
 from openpilot.sunnypilot.canopy import signal_color
 
 LAMP_HZ = 4.0           # 4 is plenty; a light does not change faster than a vote needs
@@ -96,19 +97,22 @@ def _pick(cands):
 class Probe:
     """Holds the vote and the throttle. feed() is the whole interface; nothing else has state."""
 
-    def __init__(self, path=None, model=None, publish=True, hz=LAMP_HZ, clock=time.monotonic):
+    def __init__(self, path=None, model=None, publish=True, hz=LAMP_HZ, clock=time.monotonic,
+                 log_path=None):
         self.path = path      # the shm event file
         self.model = model    # the lamp weights; None means light_colour's default
         self.publish = publish
         self.dt = 1.0 / max(0.5, hz)
         self.clock = clock
         self.vote = light_colour.Vote()
+        self.log = light_log.Tracker()
+        self.log_path = log_path
         self.last = 0.0
         self.event = None
         self.seen = 0
         self.reads = 0
 
-    def feed(self, img_bgr, sig, now=None):
+    def feed(self, img_bgr, sig, mph=None, now=None):
         """One frame. `sig` is the read for the mapped signal ahead ({m, lat, lon}) or None.
 
         Returns the event it published, or None when this frame said nothing (no signal ahead, no
@@ -126,16 +130,22 @@ class Probe:
         lamp = _pick(lamp_candidates(img_bgr))
         if lamp is None:
             return None
-        state, conf = light_colour.classify(_crop(img_bgr, lamp["box"]), self.model)
+        crop = _crop(img_bgr, lamp["box"])
+        state, conf = light_colour.classify(crop, self.model)
+        feats = light_colour.features(crop, self.model)
         self.reads += 1
         voted = self.vote.add(state)
         # publish the vote, not the frame: one confident frame is not a reading
         ev = {"state": voted, "conf": conf if voted == state else 0.0,
               "m": m, "lat": sig.get("lat"), "lon": sig.get("lon"),
-              "box": lamp["box"], "src": "colour"}
+              "box": lamp["box"], "src": "colour", "f": feats}
         if self.publish:
             signal_color.write(ev["state"], ev["conf"], ev["m"], ev["lat"], ev["lon"], path=self.path)
         self.event = ev
+        # keep the settled read, and the ones before it, labelled later by what the car does at the light
+        closed = self.log.add(ev, mph, (sig or {}).get("state"), now)
+        if isinstance(closed, dict) and closed.get("rows"):
+          light_log.append(light_log.label(closed), self.log_path)
         return ev
 
 
