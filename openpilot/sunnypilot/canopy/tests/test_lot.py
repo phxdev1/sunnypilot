@@ -344,3 +344,25 @@ def test_the_stop_row_carries_the_approach_trace(paths):
   assert stop and len(stop[0]["trace"]) >= 3
   assert all(len(e) == 3 for e in stop[0]["trace"])
   assert any(e[2] is not None and abs(e[2] - 0.42) < 0.01 for e in stop[0]["trace"])
+
+
+def test_an_unmapped_visit_survives_a_creep_and_ends_on_speed(paths):
+  """The 21:54Z bug: with no polygon, leaving was tested as an edge crossing, so every unmapped
+  visit died 2 s in. It must last while he creeps and end when he actually drives away."""
+  m, idx, live, posts, _, log, bays = paths
+  write_index(idx)
+  far = Gps(LAT + 0.05, LON + 0.05)
+  t = 1000.0
+  for mph_v, steer in ((6.0, 0.0), (4.0, 20.0), (1.5, 35.0), (0.2, 40.0), (2.0, 55.0), (3.0, 70.0),
+                       (3.0, 70.0), (3.0, 70.0), (3.0, 70.0), (3.0, 70.0)):
+    t += 0.6
+    m.update(far, CS(steer=steer), mph_v / 2.23694, now=t)
+  assert m.active
+  for _ in range(6):                       # creeping on, 5 mph, well past the old 2 s exit
+    t += 0.6
+    assert m.update(far, CS(steer=70.0), 5.0 / 2.23694, now=t) is False
+  assert m.active and m.last_event is None
+  for _ in range(6):                       # drives off, 12 mph held
+    t += 0.6
+    m.update(far, CS(steer=0.0), 12.0 / 2.23694, now=t)
+  assert not m.active and m.last_event[1]["reason"] == "drove_off"

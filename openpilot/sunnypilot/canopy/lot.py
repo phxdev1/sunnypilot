@@ -57,6 +57,9 @@ MANEUVER_STOP_MPH = 0.7
 MANEUVER_STEER_DEG = 40.0   # total wheel travel in the window: a bay needs the wheel worked
 TRACE_HZ = 2.0
 TRACE_S = 20.0
+# An unmapped visit has no polygon to leave, so it ends the way he actually leaves: sustained speed.
+DROVE_OFF_MPH = 8.0
+DROVE_OFF_S = 3.0
 
 
 def point_in_poly(flat, lat: float, lon: float) -> bool:
@@ -135,6 +138,7 @@ class LotMode:
     self.cued = set()
     self.cue = None       # ("full_in", {...}) once per bay per visit, for the caller to play
     self.trigger = None   # "mapped" or "maneuver", why this visit started
+    self._fast_since = None
     self.trace = collections.deque(maxlen=int(TRACE_S * TRACE_HZ))   # (mph, steer_deg, lane_prob)
     self._trace_t = -1e9
     self.travel = 0.0
@@ -291,6 +295,7 @@ class LotMode:
         return False
       self.active, self.started_at, self.area = True, now, here
       self.trigger = "mapped" if mapped else "maneuver"
+      self._fast_since = None
       self._out_since = None
       self.travel = self.total = self.stops = self.steer_max = 0.0
       self._last_now = now
@@ -304,7 +309,16 @@ class LotMode:
       self._live(now, wall, force=True, active=True, mph=round(mph, 1), gear=gear, secs=0.0)
       return True
 
-    if here is not None:
+    if self.area is None:
+      # Unmapped visit: there is no polygon edge to cross, so leaving is a matter of speed.
+      if mph > DROVE_OFF_MPH:
+        self._fast_since = self._fast_since or now
+        if now - self._fast_since >= DROVE_OFF_S:
+          self._end("drove_off", now, wall, gps)
+          return True
+      else:
+        self._fast_since = None
+    elif here is not None:
       self._out_since = None
     else:
       self._out_since = self._out_since or now
