@@ -99,6 +99,16 @@ def model(path=None):
   return _model["data"]
 
 
+def features(img_bgr, path=None):
+  """The eleven numbers the model would see for this crop, in its own preprocessing. Logged with every
+  published read (light_log.py) so a retrain needs no pixels, only the numbers and the outcome."""
+  m = model(path)
+  prep = PREPS.get((m or {}).get("prep") or "none", PREPS["none"])
+  if img_bgr is None or getattr(img_bgr, "size", 0) == 0:
+    return []
+  return [float(x) for x in colour_features(prep(img_bgr))]
+
+
 def classify(img_bgr, path=None):
   """(state, confidence). "unknown" whenever the model is absent or the crop is unusable."""
   m = model(path)
