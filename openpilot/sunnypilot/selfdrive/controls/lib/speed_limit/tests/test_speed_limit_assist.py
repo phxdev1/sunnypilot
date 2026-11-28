@@ -232,6 +232,25 @@ class TestSpeedLimitAssist(OpenpilotTestCase):
     assert self.sla.state in ACTIVE_STATES
     assert self.sla.output_v_target == old_speed_limit
 
+  def test_held_limit_never_raises_target(self):
+    # Canopy: the map dropped the limit but the freeway's 65 (plus offset) is still held. The held
+    # limit may not push the plan up from the surface street speed (drive 17, Dobson Rd).
+    self.initialize_active_state(SPEED_LIMITS['city'])
+    self.sla.plan_target_prev = SPEED_LIMITS['city']
+
+    self.sla.update(True, False, SPEED_LIMITS['city'], 0, SPEED_LIMITS['city'],
+                    0, SPEED_LIMITS['highway'], True, 0, self.events_sp)
+    assert self.sla.output_v_target == SPEED_LIMITS['city']
+
+  def test_held_limit_still_holds_the_plan_down(self):
+    # The other direction is the useful one: a held 35 still slows a 65 set speed.
+    self.initialize_active_state(SPEED_LIMITS['highway'])
+    self.sla.plan_target_prev = SPEED_LIMITS['highway']
+
+    self.sla.update(True, False, SPEED_LIMITS['highway'], 0, SPEED_LIMITS['highway'],
+                    0, SPEED_LIMITS['city'], True, 0, self.events_sp)
+    assert self.sla.output_v_target == SPEED_LIMITS['city']
+
   def test_distance_based_adapting(self):
     self.sla.state = SpeedLimitAssistState.adapting
     self.sla.v_cruise_cluster_prev = self.pcm_long_max_set_speed

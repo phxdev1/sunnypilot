@@ -175,11 +175,20 @@ class SpeedLimitAssist:
     return True
 
   def get_v_target_from_control(self) -> float:
+    target = None
     if self._has_speed_limit:
       if self.pcm_op_long and self.is_enabled:
-        return self._speed_limit_final_last
-      if not self.pcm_op_long and self.is_active:
-        return self._speed_limit_final_last + self._live_adj_ms
+        target = self._speed_limit_final_last
+      elif not self.pcm_op_long and self.is_active:
+        target = self._speed_limit_final_last + self._live_adj_ms
+
+    if target is not None:
+      # Canopy: while the map has dropped the limit, the held one may keep the plan down but never push
+      # it up. On a surface street after a freeway exit the held freeway limit read as the car setting
+      # 73 mph by itself (drive 17, Dobson Rd, Nov 27).
+      if self._speed_limit <= 0. and self.plan_target_prev < target:
+        target = self.plan_target_prev
+      return target
 
     # Fallback
     return V_CRUISE_UNSET

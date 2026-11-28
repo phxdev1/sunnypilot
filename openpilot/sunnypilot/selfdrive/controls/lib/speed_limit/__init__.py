@@ -6,6 +6,10 @@ See the LICENSE.md file in the root directory for more details.
 """
 LIMIT_ADAPT_ACC = -1.  # m/s^2 Ideal acceleration for the adapting (braking) phase when approaching speed limits.
 LIMIT_MAX_MAP_DATA_AGE = 10.  # s Maximum time to hold to map data, then consider it invalid inside limits controllers.
+# Canopy: a limit the map has dropped is held this long, and while held it may keep the plan down
+# but never push it up (drive 17, Nov 27: the 65 mph freeway limit plus Mark's +8 offset was still
+# held on Dobson Rd after the exit, and the sync wound the set speed from 35 to 73 mph there).
+SPEED_LIMIT_LOST_HOLD_S = 5.
 
 # Speed Limit Assist constants
 PCM_LONG_REQUIRED_MAX_SET_SPEED = {

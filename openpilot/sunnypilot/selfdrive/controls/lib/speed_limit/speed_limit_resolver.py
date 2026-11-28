@@ -14,7 +14,8 @@ from openpilot.common.params import Params
 from openpilot.common.realtime import DT_MDL
 from openpilot.common.swaglog import cloudlog
 from openpilot.sunnypilot import PARAMS_UPDATE_PERIOD, get_sanitize_int_param
-from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit import LIMIT_MAX_MAP_DATA_AGE, LIMIT_ADAPT_ACC
+from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit import LIMIT_MAX_MAP_DATA_AGE, LIMIT_ADAPT_ACC, \
+  SPEED_LIMIT_LOST_HOLD_S
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.common import Policy, OffsetType
 from openpilot.sunnypilot.canopy.speed_offsets import LearnedSpeedOffsets
 from openpilot.sunnypilot.canopy.merge_up import MergeUp, plan_max_curvature
@@ -98,6 +99,7 @@ class SpeedLimitResolver:
     self.speed_limit_final_last = 0.
     self.speed_limit_offset = 0.
     self.wave_mph = 0.
+    self._last_valid_mono = 0.
 
   def update_speed_limit_states(self) -> None:
     self.speed_limit_final = self.speed_limit + self.speed_limit_offset
@@ -105,6 +107,7 @@ class SpeedLimitResolver:
     if self.speed_limit > 0.:
       self.speed_limit_last = self.speed_limit
       self.speed_limit_final_last = self.speed_limit_final
+      self._last_valid_mono = time.monotonic()
 
   @property
   def speed_limit_valid(self) -> bool:
@@ -112,7 +115,11 @@ class SpeedLimitResolver:
 
   @property
   def speed_limit_last_valid(self) -> bool:
-    return self.speed_limit_last > 0.
+    # Canopy: the last limit only outlives the map by SPEED_LIMIT_LOST_HOLD_S. Upstream held it for the
+    # rest of the drive, so a freeway limit stayed the plan's target on the surface streets after the exit.
+    if self.speed_limit_last <= 0. or self._last_valid_mono <= 0.:
+      return False
+    return time.monotonic() - self._last_valid_mono <= SPEED_LIMIT_LOST_HOLD_S
 
   def update_params(self):
     if self.frame % int(PARAMS_UPDATE_PERIOD / DT_MDL) == 0:

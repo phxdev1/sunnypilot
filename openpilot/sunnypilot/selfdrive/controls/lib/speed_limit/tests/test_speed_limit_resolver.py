@@ -10,13 +10,19 @@ import time
 from openpilot.common.parameterized import parameterized
 
 from openpilot.cereal import custom
-from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit import LIMIT_MAX_MAP_DATA_AGE
+from openpilot.common.constants import CV
+from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit import LIMIT_MAX_MAP_DATA_AGE, SPEED_LIMIT_LOST_HOLD_S
 
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_resolver import SpeedLimitResolver, ALL_SOURCES
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.common import Policy
 from openpilot.common.test import OpenpilotTestCase
 
 SpeedLimitSource = custom.LongitudinalPlanSP.SpeedLimit.Source
+
+SPEED_LIMITS = {
+  'city': 35 * CV.MPH_TO_MS,
+  'highway': 65 * CV.MPH_TO_MS,
+}
 
 
 def create_mock(properties, mocker):
@@ -145,3 +151,18 @@ class TestSpeedLimitResolverValidation(OpenpilotTestCase):
     resolver._get_from_map_data(sm_mock)
     assert resolver.limit_solutions[SpeedLimitSource.map] == 0.
     assert resolver.distance_solutions[SpeedLimitSource.map] == 0.
+
+  def test_lost_map_limit_expires(self, resolver_class):
+    # Canopy: a limit the map has dropped is held only SPEED_LIMIT_LOST_HOLD_S, not for the whole drive.
+    resolver = resolver_class()
+    resolver.speed_limit = SPEED_LIMITS['highway']
+    resolver.update_speed_limit_states()
+    assert resolver.speed_limit_last_valid
+
+    resolver.speed_limit = 0.
+    resolver.update_speed_limit_states()
+    assert resolver.speed_limit_last_valid  # still held right after the map goes away
+    assert resolver.speed_limit_final_last == SPEED_LIMITS['highway']
+
+    resolver._last_valid_mono -= SPEED_LIMIT_LOST_HOLD_S + 1.
+    assert not resolver.speed_limit_last_valid
