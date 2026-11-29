@@ -134,6 +134,24 @@ def area_at(idx: dict, lat: float, lon: float):
   return None
 
 
+def request_tap(path: str = REQUEST_PATH, wall: float | None = None) -> bool:
+  """One tap on a Park control, from the car screen's chip or the head unit over hudd.
+
+  Writes the one-shot request parking.update reads. Freshness is checked there (TAP_FRESH_S), so a
+  request left on tmpfs from an earlier drive does nothing. True when it was written.
+  """
+  try:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    wall = time.time() if wall is None else wall
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w") as f:
+      json.dump({"t": round(wall, 3)}, f, separators=(",", ":"))
+    os.replace(tmp, path)
+    return True
+  except OSError:
+    return False
+
+
 def _gear(car_state) -> str:
   try:
     return str(car_state.gearShifter)

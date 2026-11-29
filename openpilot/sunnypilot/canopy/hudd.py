@@ -40,6 +40,15 @@ the tailnet and nowhere else (not from the LTE side, not from home Wi-Fi).
                at most while parking, one final {"active": false, "reason"} at the end). It carries
                "where" ("home"|"lot"|"tap") and "why" (the detector) but never a coordinate inside.
   GET /garage, /lot  the same state, only while it is at the home spot or in a lot (older callers).
+  POST /parking {"action":"tap"}  the head unit's Park button: starts Parking Mode (or ends it) on
+               the comma, the same request the screen's own chip writes. Answers {"ok"}.
+  GET /camera  the road camera as MJPEG (multipart/x-mixed-replace, 5 frames a second, 640 px wide)
+               while a client is connected (canopy/parkcam.py). /data/canopy/hud_off and
+               /data/canopy/parkcam_off stop it; it stops itself 20 s after the last client.
+  /events also carries {"type": "parking_view", ...} five times a second while Parking Mode is on:
+               the model's path, lane lines and road edges in normalized image coordinates of that
+               camera (0..1, y down, a null breaks a line), for the head unit to draw over the
+               frames. It is the same plan the comma's own screen shows, nothing extra.
   /events also carries {"type": "cue", "slot", "sound": "custom"|"stock"|"silent", "played", "mph",
                "text", "lead_m"} each time a Canopy prompt fires, so Zia can speak only when the
                comma stayed silent and keep quiet right after a cue that already played.
@@ -81,12 +90,16 @@ from openpilot.sunnypilot.canopy import heads as canopy_heads
 from openpilot.sunnypilot.canopy import keepalive
 from openpilot.sunnypilot.canopy import leadkind
 from openpilot.sunnypilot.canopy import lookahead_local
+from openpilot.sunnypilot.canopy import parking as canopy_parking
+from openpilot.sunnypilot.canopy import parkcam
 from openpilot.sunnypilot.canopy import signal_read
 from openpilot.sunnypilot.canopy import sounds as canopy_sounds
 from openpilot.sunnypilot.canopy import params_file
 
 PORT = int(os.environ.get("CANOPY_HUD_PORT", "8870"))
 OFF_FLAG = "/data/canopy/hud_off"
+PARKCAM_OFF = "/data/canopy/parkcam_off"
+MJPEG_BOUNDARY = "canopyframe"
 VOICE_FILE = os.path.join(banner.BANNER_DIR, "voice_merge.json")
 VOICE_STATE = os.path.join(banner.BANNER_DIR, "voice_merge_state.json")
 VOICE_LIVE = "/data/canopy/voice_merge_live"
@@ -647,7 +660,7 @@ def pump(sleep=time.sleep):
 
 def _pump_frames():
   sm = messaging.SubMaster(["modelV2", "carState", "selfdriveState", "radarState", "carControl",
-                              "extrinsicsCalibration", _GPS])
+                              "extrinsicsCalibration", "deviceState", "narrowRoadCameraState", _GPS])
   _pump["err"] = None
   prev = None
   next_t = 0.0
@@ -698,7 +711,46 @@ def _pump_frames():
         pass
     for e in events_from(prev, cur):
       publish(_clients_ev, json.dumps(e, separators=(",", ":")))
+    try:
+      pv = parking_view(sm, now)
+      if pv is not None:
+        publish_lossy(_clients_ev, json.dumps(pv, separators=(",", ":")))
+    except Exception:
+      pass  # masks are a display extra: a bad frame must never stop the stream
     prev = cur
+
+
+PARKVIEW_S = 0.2   # masks with the camera: 5 a second while Parking Mode is on
+
+
+def parking_view(sm, now) -> dict | None:
+  """The masks over the camera while Parking Mode is on (canopy/parkcam.py), or None.
+
+  Normalized image coordinates of the road camera, so the head unit draws them over the frames at
+  whatever size it shows. The same model plan the comma's own screen draws, nothing extra; no
+  coordinate of the car, and nothing from the frames but the lines.
+  """
+  st = parking_state()
+  if not st or not st.get("active") or not any(getattr(q, "drive", False) for q in _clients_ev):
+    return None
+  if now - _view["t"] < PARKVIEW_S:
+    return None
+  calib = sm["extrinsicsCalibration"]
+  if str(calib.calStatus) != "calibrated":
+    return None
+  _view["t"] = now
+  conf = parkcam.camera_conf(sm["deviceState"].deviceType, sm["narrowRoadCameraState"].sensor)
+  view = parkcam.projector(calib.rpyCalib)
+  path_z = float(calib.height[0]) if len(calib.height) else 1.2
+  m = parkcam.mask_lines(sm["modelV2"], conf, view, path_z=path_z)
+  if m is None:
+    return None
+  m["type"] = "parking_view"
+  m["t"] = round(time.time(), 2)
+  return m
+
+
+_view = {"t": 0.0}
 
 
 class H(BaseHTTPRequestHandler):
@@ -740,8 +792,47 @@ class H(BaseHTTPRequestHandler):
     self.end_headers()
     self.wfile.write(body)
 
+  def _mjpeg(self):
+    """The road camera as multipart JPEG (canopy/parkcam.py), at the grabber's own rate.
+
+    The grabber starts on the first reader and stops itself 20 s after the last one, so nothing is
+    encoded while nobody watches. /data/canopy/hud_off or parkcam_off ends a stream already open.
+    """
+    grab = parkcam.grabber()
+    self.close_connection = True
+    self.send_response(200)
+    self.send_header("Content-Type", f"multipart/x-mixed-replace; boundary={MJPEG_BOUNDARY}")
+    self.send_header("Cache-Control", "no-store")
+    self.end_headers()
+    sent = None
+    try:
+      while not os.path.exists(OFF_FLAG) and not os.path.exists(PARKCAM_OFF):
+        fr = grab.frame()   # also keeps the grabber awake
+        if fr is None:
+          time.sleep(0.05)
+          continue
+        if fr[0] is sent:   # nothing new yet: wait rather than repeat a frame
+          time.sleep(0.02)
+          continue
+        sent = fr[0]
+        self.wfile.write((f"--{MJPEG_BOUNDARY}\r\nContent-Type: image/jpeg\r\nContent-Length: {len(fr[0])}\r\n"
+                          f"X-Frame-W: {fr[1]}\r\nX-Frame-H: {fr[2]}\r\n\r\n").encode())
+        self.wfile.write(fr[0])
+        self.wfile.write(b"\r\n")
+    except (BrokenPipeError, ConnectionResetError, OSError):
+      pass  # the reader left
+
   def do_POST(self):
     path = self.path.split("?")[0]
+    if path == "/parking":
+      # the head unit's Park button: the same one-shot request the comma's own chip writes
+      try:
+        n = int(self.headers.get("Content-Length") or 0)
+        if n:
+          self.rfile.read(min(n, 512))
+      except (ValueError, OSError):
+        pass
+      return self._json(200, {"ok": canopy_parking.request_tap()})
     if path == "/voice_merge":
       try:
         n = int(self.headers.get("Content-Length") or 0)
@@ -813,6 +904,8 @@ class H(BaseHTTPRequestHandler):
       return self._json(200, {"garage": garage_state()})
     if path == "/lot":
       return self._json(200, {"lot": lot_state()})
+    if path == "/camera":
+      return self._mjpeg()
     if path == "/lookahead":
       return self._json(200, {"lookahead": _la["view"],
                               "age_s": round(time.monotonic() - _la["t"], 1) if _la["view"] else None,

@@ -1,27 +1,22 @@
 """Tap to park: one button on the comma screen that starts and ends Canopy Parking Mode.
 
-A small pill at the bottom left, out of the banner's way. It writes a request on tmpfs
-(/dev/shm/canopy/parking_request.json) that sunnypilot/canopy/parking.py reads on the planner side,
-because the planner owns the mode: the button never assumes, it shows what the live file says and
-its label follows. Tapping again while Parking Mode is on ends it.
+A small pill at the bottom left, out of the banner's way. It writes the same one-shot request the
+head unit's Park button writes over hudd (sunnypilot/canopy/parking.py request_tap), because the
+planner owns the mode: the button never assumes, it shows what the live file says and its label
+follows. Tapping again while Parking Mode is on ends it.
 
 It is shown onroad, up to SHOW_MAX_MPH: above that there is nothing to park, and a button that
 silently does nothing is worse than no button. It steps aside for a real openpilot alert.
 """
-import json
-import os
-import time
-
 import pyray as rl
 
 from openpilot.selfdrive.ui.mici.onroad.canopy_mode import CanopyMode
 from openpilot.selfdrive.ui.ui_state import ui_state
-from openpilot.sunnypilot.canopy import banner
 from openpilot.system.ui.lib.application import gui_app, FontWeight
 from openpilot.system.ui.lib.text_measure import measure_text_cached
 from openpilot.system.ui.widgets import Widget
+from openpilot.sunnypilot.canopy import banner, parking
 
-REQ = os.path.join(banner.BANNER_DIR, "parking_request.json")
 SHOW_MAX_MPH = 25.0
 FONT_SIZE = 26
 PAD_X = 20
@@ -82,14 +77,7 @@ class ParkingTap(Widget):
 
   def _tap(self):
     self._tapped = True
-    try:
-      os.makedirs(banner.BANNER_DIR, exist_ok=True)
-      tmp = f"{REQ}.{os.getpid()}.tmp"
-      with open(tmp, "w") as f:
-        json.dump({"t": round(time.time(), 3)}, f, separators=(",", ":"))
-      os.replace(tmp, REQ)
-    except OSError:
-      pass
+    parking.request_tap()
 
   def _render(self, rect: rl.Rectangle):
     on = self._on

@@ -1,0 +1,330 @@
+"""Tests for canopy/parkcam.py: the projection the head unit draws masks with, and the frame grabber."""
+import json
+import time
+import types
+
+import numpy as np
+import pytest
+
+from openpilot.sunnypilot.canopy import parkcam
+
+CONF = parkcam.camera_conf("tici", "ar0231")   # 1928 x 1208, f 2648
+
+
+def line(xs, ys, zs):
+  return types.SimpleNamespace(x=list(xs), y=list(ys), z=list(zs))
+
+
+def model(xs=(1, 5, 10, 20, 30), ys=(0, 0, 0, 0, 0), zs=(0, 0, 0, 0, 0)):
+  return types.SimpleNamespace(
+    position=line(xs, ys, zs),
+    laneLines=[line(xs, [y + 1.8] * len(xs), zs) for y in (-5.4, -1.8, 1.8, 5.4)],
+    roadEdges=[line(xs, [y + 6.0] * len(xs), zs) for y in (-6.0, 6.0)],
+    laneLineProbs=[0.91, 0.88, 0.42, 0.31],
+  )
+
+
+def test_the_camera_config_is_the_ui_table():
+  assert (CONF.width, CONF.height) == (1928, 1208)
+  assert parkcam.camera_conf("nothing", "here").width == 1928   # falls back to tici ar0231
+
+
+def test_the_projector_is_the_uis_view_matrix():
+  from openpilot.common.transformations.camera import view_frame_from_device_frame
+  v = parkcam.projector([0.0, 0.0, 0.0])
+  assert np.allclose(v, view_frame_from_device_frame)
+  # a calibration turn moves it, and it stays a 3x3
+  v2 = parkcam.projector([0.0, 0.02, 0.0])
+  assert v2.shape == (3, 3) and not np.allclose(v, v2)
+
+
+def test_a_point_straight_ahead_lands_in_the_middle():
+  p = parkcam.project_points([(20.0, 0.0, 0.0)], CONF, parkcam.projector())[0]
+  assert p[0] == pytest.approx(0.5, abs=1e-3)
+  assert p[1] == pytest.approx(0.5, abs=1e-3)
+
+
+def test_closer_and_further_points_share_the_centre():
+  pts = parkcam.project_points([(5.0, 0.0, 0.0), (50.0, 0.0, 0.0)], CONF, parkcam.projector())
+  assert all(abs(p[0] - 0.5) < 1e-3 and abs(p[1] - 0.5) < 1e-3 for p in pts)
+
+
+def test_a_point_behind_or_far_off_the_frame_is_a_break():
+  v = parkcam.projector()
+  assert parkcam.project_points([(-5.0, 0.0, 0.0)], CONF, v) == [None]      # behind the camera
+  assert parkcam.project_points([(2.0, 400.0, 0.0)], CONF, v) == [None]     # far out of frame
+  assert parkcam.project_points([(20.0, 0.0, 0.0), None], CONF, v) == parkcam.project_points([(20.0, 0.0, 0.0)], CONF, v) + [None]
+
+
+def test_the_height_offset_moves_the_line_the_way_the_ui_does():
+  """The lift is the UI's z_off: same matrix, same sign, so the masks sit where openpilot draws."""
+  v = parkcam.projector()
+  low = parkcam.project_points([(10.0, 0.0, 0.0)], CONF, v)[0]
+  lifted = parkcam.project_points([(10.0, 0.0, 0.0)], CONF, v, lift_z=1.2)[0]
+  expected = (CONF.focal_length * 1.2) / 10.0 / CONF.height + 0.5
+  assert lifted[1] == pytest.approx(expected, abs=1e-3)
+  assert lifted[1] != low[1]
+
+
+def test_masks_carry_path_lanes_and_edges():
+  m = parkcam.mask_lines(model(), CONF, parkcam.projector(), path_z=1.2)
+  assert (m["w"], m["h"]) == (1928, 1208)
+  assert len(m["path"]) == 5 and m["path"][-1] is not None   # 30 m out is on the frame
+  assert len(m["lanes"]) == 4 and len(m["edges"]) == 2
+  assert m["lane_probs"] == [0.91, 0.88, 0.42, 0.31]
+  for p in [x for x in m["path"] if x] + [q for ln in m["lanes"] + m["edges"] for q in ln if q]:
+    assert -0.2 <= p[0] <= 1.2 and -0.2 <= p[1] <= 1.2   # just off frame is kept, so a line stays whole
+
+
+def test_no_model_is_no_masks():
+  assert parkcam.mask_lines(None, CONF, parkcam.projector()) is None
+
+
+def test_a_model_missing_a_lane_does_not_raise():
+  m = model()
+  m.laneLines = m.laneLines[:1]
+  m.roadEdges = []
+  out = parkcam.mask_lines(m, CONF, parkcam.projector())
+  assert len(out["lanes"]) == 1 and out["edges"] == []
+
+
+# ---- the grabber ------------------------------------------------------------------------------
+
+class Clock:
+  t = 0.0
+
+  def __call__(self):
+    return self.t
+
+
+class Source:
+  """Hands out `n` frames, then nothing, the way a camera that stopped would."""
+
+  def __init__(self, n=8, w=1280, h=720):
+    self.n, self.w, self.h = n, w, h
+    self.calls = 0
+
+  def recv_frame(self):
+    self.calls += 1
+    if self.calls > self.n:
+      return None
+    return np.zeros((self.h, self.w, 3), dtype=np.uint8)
+
+
+def test_encode_downscales_and_makes_a_jpeg():
+  img = np.zeros((720, 1280, 3), dtype=np.uint8)
+  data, w, h = parkcam.encode(img, width=640, quality=70)
+  assert data[:2] == b"\xff\xd8" and data[-2:] == b"\xff\xd9"
+  assert w == 640 and h == 360
+
+
+def test_encode_leaves_a_small_frame_alone():
+  data, w, h = parkcam.encode(np.zeros((240, 320, 3), dtype=np.uint8), width=640)
+  assert (w, h) == (320, 240)
+
+
+def test_encode_of_nothing_is_none():
+  assert parkcam.encode(None) is None
+  assert parkcam.encode(np.zeros((0, 0, 3), dtype=np.uint8)) is None
+
+
+def test_the_grabber_keeps_the_newest_frame_and_stops_when_unwatched():
+  clock = Clock()
+  sleeps = []
+
+  def sleep(s):
+    sleeps.append(s)
+    clock.t += s
+
+  g = parkcam.Grabber(fps=5.0, idle_s=1.0, source_factory=lambda: Source(60), clock=clock, sleep=sleep)
+  g.touched()
+  g._run()   # one loop, in this thread: the fake sleep moves the clock so idle ends it
+  assert g.frames >= 3
+  assert g.err is None
+  data, w, h = g._jpeg, g._size[0], g._size[1]
+  assert data[:2] == b"\xff\xd8" and (w, h) == (640, 360)
+  assert sleeps and max(sleeps) <= 0.2   # it never spins: one frame per 1/fps
+  assert clock.t >= 1.0                  # it stopped on its own rather than running forever
+
+
+def test_a_source_that_will_not_open_gives_nothing_and_says_why():
+  import time
+
+  def boom():
+    raise OSError("no camera")
+
+  g = parkcam.Grabber(source_factory=boom, clock=Clock(), sleep=lambda s: None)
+  g.touched()
+  g.start()
+  for _ in range(100):
+    if g.err:
+      break
+    time.sleep(0.01)
+  assert g.err == "OSError"
+  assert g._jpeg is None
+  assert g.frames == 0
+
+
+# ---- hudd's side: who gets the masks, and when ------------------------------------------------
+
+class FakeSM:
+  """Just the services parking_view reads."""
+
+  def __init__(self):
+    calib = types.SimpleNamespace(calStatus="calibrated", rpyCalib=[0.0, 0.0, 0.0], height=[1.22])
+    self._d = {
+      "extrinsicsCalibration": calib,
+      "deviceState": types.SimpleNamespace(deviceType="tici"),
+      "narrowRoadCameraState": types.SimpleNamespace(sensor="ar0231"),
+      "modelV2": model(),
+    }
+
+  def __getitem__(self, k):
+    return self._d[k]
+
+
+def _load_hudd(monkeypatch):
+  """hudd as-is when openpilot's cereal bindings are built (on the comma); otherwise the same file
+  with the few pieces it imports at load time stubbed, exactly as test_heads.py does."""
+  try:
+    from openpilot.sunnypilot.canopy import hudd as mod
+    return mod
+  except Exception:
+    pass
+
+  import importlib.util
+  import os
+  import sys
+
+  class _Any:
+    def __getattr__(self, _name):
+      return 0
+
+  cereal = types.ModuleType("openpilot.cereal")
+  cereal.messaging = types.ModuleType("openpilot.cereal.messaging")
+  cereal.custom = types.SimpleNamespace(SelfdriveStateSP=types.SimpleNamespace(AudibleAlert=_Any()))
+  gps = types.ModuleType("openpilot.common.gps")
+  gps.get_gps_location_service = lambda _p: "gpsLocation"
+  params = types.ModuleType("openpilot.common.params")
+  params.Params = lambda: types.SimpleNamespace(get_bool=lambda _k: False)
+  monkeypatch.setitem(sys.modules, "openpilot.cereal", cereal)
+  monkeypatch.setitem(sys.modules, "openpilot.cereal.messaging", cereal.messaging)
+  monkeypatch.setitem(sys.modules, "openpilot.common.gps", gps)
+  monkeypatch.setitem(sys.modules, "openpilot.common.params", params)
+
+  path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "hudd.py")
+  spec = importlib.util.spec_from_file_location("canopy_hudd_parkcam_test", path)
+  mod = importlib.util.module_from_spec(spec)
+  spec.loader.exec_module(mod)
+  return mod
+
+
+def test_the_masks_go_out_only_while_parking_and_only_to_the_car_app(monkeypatch, tmp_path):
+  import queue
+  hudd = _load_hudd(monkeypatch)
+
+  live = tmp_path / "parking_live.json"
+  monkeypatch.setattr(hudd, "PARKING_LIVE", str(live))
+  drive_client = queue.Queue()
+  drive_client.drive = True
+  monkeypatch.setattr(hudd, "_clients_ev", [drive_client])
+  sm = FakeSM()
+
+  assert hudd.parking_view(sm, 10.0) is None          # nothing parking: no masks, no cost
+  live.write_text('{"active": true, "where": "home"}')
+  hudd._view["t"] = 0.0
+  v = hudd.parking_view(sm, 10.0)
+  assert v is not None and v["type"] == "parking_view"
+  assert len(v["path"]) > 0 and len(v["lanes"]) == 4 and "lat" not in v
+
+  assert hudd.parking_view(sm, 10.1) is None          # at most 5 a second
+
+  hudd._view["t"] = 0.0
+  monkeypatch.setattr(hudd, "_clients_ev", [queue.Queue()])   # a script client, not the car app
+  assert hudd.parking_view(sm, 12.0) is None
+
+  live.write_text('{"active": false, "reason": "parked"}')
+  hudd._view["t"] = 0.0
+  monkeypatch.setattr(hudd, "_clients_ev", [drive_client])
+  assert hudd.parking_view(sm, 13.0) is None
+
+
+def test_the_masks_wait_for_a_calibrated_camera(monkeypatch, tmp_path):
+  import queue
+  hudd = _load_hudd(monkeypatch)
+
+  live = tmp_path / "parking_live.json"
+  live.write_text('{"active": true}')
+  monkeypatch.setattr(hudd, "PARKING_LIVE", str(live))
+  q = queue.Queue()
+  q.drive = True
+  monkeypatch.setattr(hudd, "_clients_ev", [q])
+  sm = FakeSM()
+  sm._d["extrinsicsCalibration"] = types.SimpleNamespace(calStatus="calibrating", rpyCalib=[0.0, 0.0, 0.0], height=[1.22])
+  hudd._view["t"] = 0.0
+  assert hudd.parking_view(sm, 10.0) is None
+
+
+def test_the_park_button_over_hudd_writes_one_request(tmp_path, monkeypatch):
+  from openpilot.sunnypilot.canopy import parking
+  hudd = _load_hudd(monkeypatch)
+
+  req = tmp_path / "parking_request.json"
+  monkeypatch.setattr(parking, "REQUEST_PATH", str(req))
+  assert parking.request_tap(path=str(req)) is True
+  d = json.loads(req.read_text())
+  assert abs(time.time() - d["t"]) < 5.0
+
+  class Fake:
+    path = "/parking"
+    headers = {"Content-Length": "0"}
+    rfile = None
+    out = []
+
+    def _json(self, code, obj):
+      self.out.append((code, obj))
+
+  f = Fake()
+  hudd.H.do_POST(f)
+  assert f.out and f.out[0][0] == 200 and f.out[0][1]["ok"] is True
+
+
+def test_the_camera_stream_is_multipart_jpeg_and_stops_on_the_flag(monkeypatch, tmp_path):
+  import io
+  hudd = _load_hudd(monkeypatch)
+  off = tmp_path / "hud_off"
+  monkeypatch.setattr(hudd, "OFF_FLAG", str(off))
+  monkeypatch.setattr(hudd, "PARKCAM_OFF", str(tmp_path / "parkcam_off"))
+  jpeg = parkcam.encode(np.zeros((40, 64, 3), dtype=np.uint8))[0]
+
+  class G:
+    n = 0
+
+    def frame(self):
+      self.n += 1
+      if self.n > 3:
+        off.write_text("1")   # the stream must end when the flag goes down
+        return None
+      return (bytes(bytearray(jpeg)), 64, 40)   # a new object each time, as a real frame is
+
+  monkeypatch.setattr(hudd.parkcam, "grabber", lambda: G())
+
+  class Fake:
+    wfile = io.BytesIO()
+    close_connection = False
+
+    def send_response(self, *_a):
+      pass
+
+    def send_header(self, *_a):
+      pass
+
+    def end_headers(self):
+      pass
+
+  f = Fake()
+  hudd.H._mjpeg(f)
+  out = f.wfile.getvalue()
+  assert out.count(b"--" + hudd.MJPEG_BOUNDARY.encode() + b"\r\n") == 3
+  assert b"Content-Type: image/jpeg" in out and b"X-Frame-W: 64" in out
+  assert out.endswith(b"\r\n")
