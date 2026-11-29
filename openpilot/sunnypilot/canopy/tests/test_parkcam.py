@@ -80,6 +80,44 @@ def test_no_model_is_no_masks():
   assert parkcam.mask_lines(None, CONF, parkcam.projector()) is None
 
 
+def lead(x, y, prob=0.9):
+  return types.SimpleNamespace(x=[x] * 5, y=[y] * 5, prob=prob)
+
+
+def test_a_lead_is_a_car_sized_box_at_its_own_position():
+  """A car 12 m ahead and a lane to the right is a box right of centre, on the road, not at the horizon."""
+  v = parkcam.projector()
+  ahead = parkcam.lead_boxes([lead(12.0, 0.0)], CONF, v, lift=1.2)[0]
+  right = parkcam.lead_boxes([lead(12.0, -3.5)], CONF, v, lift=1.2)[0]   # model y is left-positive
+  assert ahead[2] - ahead[0] > 0 and ahead[3] - ahead[1] > 0            # a box, not a point
+  assert ahead[0] < 0.5 < ahead[2]                                      # straddles the centre
+  assert right[0] > ahead[2]                                            # to the right of it
+  for b in (ahead, right):
+    assert all(-0.2 <= q <= 1.2 for q in b)
+
+
+def test_a_nearer_car_is_a_bigger_box():
+  v = parkcam.projector()
+  near = parkcam.lead_boxes([lead(6.0, 0.0)], CONF, v, lift=1.2)[0]
+  far = parkcam.lead_boxes([lead(24.0, 0.0)], CONF, v, lift=1.2)[0]
+  assert (near[2] - near[0]) > (far[2] - far[0])
+
+
+def test_a_lead_the_model_is_unsure_of_is_not_drawn():
+  v = parkcam.projector()
+  assert parkcam.lead_boxes([lead(10.0, 0.0, prob=0.1)], CONF, v) == []
+  assert parkcam.lead_boxes([lead(10.0, 0.0, prob=0.9)], CONF, v) != []
+
+
+def test_no_leads_is_an_empty_list_and_a_broken_one_does_not_raise():
+  v = parkcam.projector()
+  assert parkcam.lead_boxes([], CONF, v) == []
+  assert parkcam.lead_boxes(None, CONF, v) == []
+  assert parkcam.lead_boxes([types.SimpleNamespace(prob=0.9)], CONF, v) == []   # no x yet
+  behind = parkcam.lead_boxes([lead(-4.0, 0.0)], CONF, v)                        # behind the camera
+  assert behind == [] or all(-0.2 <= q <= 1.2 for q in behind[0])
+
+
 def test_a_model_missing_a_lane_does_not_raise():
   m = model()
   m.laneLines = m.laneLines[:1]

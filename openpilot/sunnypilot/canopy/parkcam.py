@@ -213,8 +213,12 @@ def projector(rpy_calib=None):
   return view_frame_from_device_frame @ rot_from_euler(rpy)
 
 
-def project_points(pts, conf, view, lift_z=0.0):
-  """Car-frame points (x forward, y, z) to normalized image points, None where one leaves the frame."""
+def project_points(pts, conf, view, lift_z=0.0, keep_off=False):
+  """Car-frame points (x forward, y, z) to normalized image points, None where one leaves the frame.
+
+  keep_off keeps a point that is off the frame (a box round a car close enough that its roof is out
+  of shot still has its near corners), while a point behind the camera is always None.
+  """
   out = []
   k = conf.intrinsics
   for p in pts:
@@ -231,7 +235,7 @@ def project_points(pts, conf, view, lift_z=0.0):
     except (TypeError, ValueError, IndexError):
       out.append(None)
       continue
-    if not (np.isfinite(x) and np.isfinite(y)) or x < -0.2 or x > 1.2 or y < -0.2 or y > 1.2:
+    if not (np.isfinite(x) and np.isfinite(y)) or (not keep_off and (x < -0.2 or x > 1.2 or y < -0.2 or y > 1.2)):
       out.append(None)
       continue
     out.append([round(float(x), 4), round(float(y), 4)])
@@ -252,8 +256,9 @@ def mask_lines(model, conf, view, path_z=0.0):
   """The masks for one "parking_view": path, lanes and edges in normalized image coordinates.
 
   `conf` is camera_conf(...), `view` is projector(rpyCalib), `path_z` the calibration height the UI
-  lifts the path by so it lies on the road. Lane and edge centre lines are drawn as they are. Cars
-  ahead are not: the model's lead is a distance, and a box round it would be a guess.
+  lifts the path by so it lies on the road. Lane and edge centre lines are drawn as they are. The
+  cars the model sees are lead_boxes below: the model gives each one an x and a y, so a box there
+  stands where the car is (its size is the one assumption).
   """
   if model is None:
     return None
@@ -264,6 +269,40 @@ def mask_lines(model, conf, view, path_z=0.0):
     "lane_probs": [round(float(p), 2) for p in getattr(model, "laneLineProbs", [])],
     "edges": [project_points(_line(e, MASK_IDX), conf, view) for e in list(getattr(model, "roadEdges", []))[:2]],
   }
+
+
+# ---- the cars the model sees -------------------------------------------------------------------
+
+LEAD_W_M = 1.9     # a car's width, and how tall it stands over the road: the box's one assumption
+LEAD_H_M = 1.6
+LEAD_PROB = 0.3    # under this the model is not claiming a car: no box
+
+
+def lead_boxes(leads, conf, view, lift=0.0, prob_min=LEAD_PROB, max_n=3):
+  """The model's leads as normalized boxes [x0, y0, x1, y1], nearest first, for the parking view.
+
+  Each lead already carries its own x and y in the car frame, so the box is a projection of that
+  position with a car's size around it, not a distance turned into a guess. Model y is
+  left-positive and the camera's is right-positive, so it is negated, as the comma's own
+  model_renderer does. A lead the model is not at least prob_min sure of is not drawn.
+  """
+  out = []
+  for lead in list(leads or [])[:max_n]:
+    try:
+      if float(lead.prob) < prob_min:
+        continue
+      x, y = float(lead.x[0]), -float(lead.y[0])
+      pts = [(x, y + dy, 0.0) for dy in (-LEAD_W_M / 2.0, LEAD_W_M / 2.0)]
+      pts += [(x, y + dy, LEAD_H_M) for dy in (-LEAD_W_M / 2.0, LEAD_W_M / 2.0)]
+      got = project_points(pts, conf, view, lift_z=lift, keep_off=True)
+      if any(p is None for p in got):
+        continue
+      xs = [p[0] for p in got]
+      ys = [p[1] for p in got]
+      out.append([min(xs), min(ys), max(xs), max(ys)])
+    except (TypeError, ValueError, IndexError, AttributeError):
+      continue   # a lead with no position yet is simply not drawn
+  return out
 
 
 # ---- the bay he is parking in ------------------------------------------------------------------

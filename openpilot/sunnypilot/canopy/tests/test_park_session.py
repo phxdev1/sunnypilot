@@ -104,7 +104,9 @@ class SM:
       "deviceState": types.SimpleNamespace(deviceType="tici"),
       "narrowRoadCameraState": types.SimpleNamespace(sensor="ar0231"),
       "modelV2": types.SimpleNamespace(position=ln((0,) * 5), laneLines=[ln((v,) * 5) for v in (-5.4, -1.8, 1.8, 5.4)],
-                                       roadEdges=[ln((-6.0,) * 5), ln((6.0,) * 5)], laneLineProbs=[0.91, 0.88, 0.42, 0.31]),
+                                       roadEdges=[ln((-6.0,) * 5), ln((6.0,) * 5)], laneLineProbs=[0.91, 0.88, 0.42, 0.31],
+                                       leadsV3=[types.SimpleNamespace(x=[12.0] * 5, y=[0.0] * 5, prob=0.9),
+                                                types.SimpleNamespace(x=[20.0] * 5, y=[-3.0] * 5, prob=0.2)]),
     }
 
     self.recv_frame = {}
@@ -256,6 +258,12 @@ def test_park_button_to_last_frame(ses, monkeypatch):
     for p in pairs:
       assert -0.2 <= p[0] <= 1.2 and -0.2 <= p[1] <= 1.2   # just off frame is kept, so a line stays whole
     assert "lat" not in pv and "lon" not in pv
+
+    # 4b. the cars the model sees ride with the masks as boxes, and only the sure one does
+    assert len(pv["objects"]) == 1, pv["objects"]
+    box = pv["objects"][0]
+    assert len(box) == 4 and all(-0.2 <= q <= 1.2 for q in box)
+    assert box[0] < box[2] and box[1] < box[3]
 
     # 5. the camera: two real frames over the wire, then the topic flag closes it
     def ends_soon():

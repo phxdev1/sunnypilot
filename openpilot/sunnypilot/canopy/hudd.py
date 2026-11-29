@@ -54,7 +54,10 @@ the tailnet and nowhere else (not from the LTE side, not from home Wi-Fi).
   /events also carries {"type": "parking_view", ...} five times a second while Parking Mode is on:
                the model's path, lane lines and road edges in normalized image coordinates of that
                camera (0..1, y down, a null breaks a line), for the head unit to draw over the
-               frames. It is the same plan the comma's own screen shows, nothing extra.
+               frames. It is the same plan the comma's own screen shows, nothing extra. "objects"
+               is the cars the model sees as [x0, y0, x1, y1] boxes in the same coordinates (a car's
+               size at the model's own position for that lead, at most three, sure ones only), so
+               a car in his way is outlined before he turns into it.
   /events also carries {"type": "cue", "slot", "sound": "custom"|"stock"|"silent", "played", "mph",
                "text", "lead_m"} each time a Canopy prompt fires, so Zia can speak only when the
                comma stayed silent and keep quiet right after a cue that already played.
@@ -789,6 +792,10 @@ def parking_view(sm, now) -> dict | None:
         m["bay"] = _flat_bay(b)
     except Exception:
       pass  # an outline is an extra: never a reason to drop the frame
+  try:
+    m["objects"] = parkcam.lead_boxes(sm["modelV2"].leadsV3, conf, view, lift=path_z)
+  except Exception:
+    m["objects"] = []   # the boxes are an extra too, and an empty list is what the head unit draws nothing for
   m["type"] = "parking_view"
   m["t"] = round(time.time(), 2)
   return m
