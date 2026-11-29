@@ -45,6 +45,12 @@ the tailnet and nowhere else (not from the LTE side, not from home Wi-Fi).
   GET /camera  the road camera as MJPEG (multipart/x-mixed-replace, 5 frames a second, 640 px wide)
                while a client is connected (canopy/parkcam.py). /data/canopy/hud_off and
                /data/canopy/parkcam_off stop it; it stops itself 20 s after the last client.
+  GET /frame   one road camera frame as image/jpeg, for anything that wants a picture and not a
+               stream (a curl, a tool, another service): the same bytes and X-Frame-W / X-Frame-H
+               headers as one part of /camera, no multipart framing, no held connection. Answers
+               503 {"ok": false, "error": "off"|"no frame"} under the same two flags or when the
+               camera has not delivered yet (it waits 4 s for one). Same grabber, so a frame taken
+               while a stream is open is the frame the stream just sent.
   /events also carries {"type": "parking_view", ...} five times a second while Parking Mode is on:
                the model's path, lane lines and road edges in normalized image coordinates of that
                camera (0..1, y down, a null breaks a line), for the head unit to draw over the
@@ -100,6 +106,7 @@ PORT = int(os.environ.get("CANOPY_HUD_PORT", "8870"))
 OFF_FLAG = "/data/canopy/hud_off"
 PARKCAM_OFF = "/data/canopy/parkcam_off"
 MJPEG_BOUNDARY = "canopyframe"
+FRAME_WAIT_S = 4.0   # GET /frame waits this long for the camera's first frame before saying none
 VOICE_FILE = os.path.join(banner.BANNER_DIR, "voice_merge.json")
 VOICE_STATE = os.path.join(banner.BANNER_DIR, "voice_merge_state.json")
 VOICE_LIVE = "/data/canopy/voice_merge_live"
@@ -882,6 +889,27 @@ class H(BaseHTTPRequestHandler):
     except (BrokenPipeError, ConnectionResetError, OSError):
       pass  # the reader left
 
+  def _frame(self):
+    """One frame, for a caller that wants a picture and not a stream (GET /frame).
+
+    The same grabber the stream reads, so this is the frame the stream just sent. The same off flags
+    as the stream end it, and a camera that has not delivered yet is a 503 rather than a wait that
+    never ends: a caller asking for one frame wants an answer, not a connection to hold.
+    """
+    if os.path.exists(OFF_FLAG) or os.path.exists(PARKCAM_OFF):
+      return self._json(503, {"ok": False, "error": "off"})
+    fr = parkcam.grabber().once(FRAME_WAIT_S)
+    if fr is None:
+      return self._json(503, {"ok": False, "error": "no frame"})
+    self.send_response(200)
+    self.send_header("Content-Type", "image/jpeg")
+    self.send_header("Cache-Control", "no-store")
+    self.send_header("Content-Length", str(len(fr[0])))
+    self.send_header("X-Frame-W", str(fr[1]))
+    self.send_header("X-Frame-H", str(fr[2]))
+    self.end_headers()
+    self.wfile.write(fr[0])
+
   def do_POST(self):
     path = self.path.split("?")[0]
     if path == "/parking":
@@ -966,6 +994,8 @@ class H(BaseHTTPRequestHandler):
       return self._json(200, {"lot": lot_state()})
     if path == "/camera":
       return self._mjpeg()
+    if path == "/frame":
+      return self._frame()
     if path == "/lookahead":
       return self._json(200, {"lookahead": _la["view"],
                               "age_s": round(time.monotonic() - _la["t"], 1) if _la["view"] else None,

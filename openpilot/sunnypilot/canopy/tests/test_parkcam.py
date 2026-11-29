@@ -147,6 +147,36 @@ def test_the_grabber_keeps_the_newest_frame_and_stops_when_unwatched():
   assert clock.t >= 1.0                  # it stopped on its own rather than running forever
 
 
+def test_once_hands_over_the_newest_frame_and_touches_the_grabber():
+  """The still picture GET /frame serves: one frame, no stream, and it keeps the grabber awake."""
+  clock = Clock()
+
+  def sleep(s):
+    clock.t += s
+
+  g = parkcam.Grabber(clock=clock, sleep=sleep, source_factory=lambda: Source(1))
+  g.start = lambda: True                    # the loop itself is tested above; only the wait is here
+  assert g.once(timeout=1.0) is None        # nothing has been encoded yet: the wait runs out
+  assert clock.t >= 1.0                     # it waited rather than returning a made-up frame
+  jpeg, w0, h0 = parkcam.encode(np.zeros((40, 64, 3), dtype=np.uint8))
+  g._jpeg, g._size = jpeg, (w0, h0)
+  data, w, h = g.once(timeout=1.0)
+  assert data[:2] == b"\xff\xd8" and data[-2:] == b"\xff\xd9"
+  assert (w, h) == (64, 40)
+  assert g._asked == clock.t                # a caller that takes one frame keeps the camera open
+
+
+def test_the_still_frame_is_the_one_the_stream_just_sent():
+  """One grabber, so a frame taken while a stream is open is that frame, not a second capture."""
+  clock = Clock()
+  g = parkcam.Grabber(clock=clock, sleep=lambda s: None, source_factory=lambda: Source(1))
+  g.start = lambda: True
+  jpeg, w, h = parkcam.encode(np.zeros((40, 64, 3), dtype=np.uint8))
+  g._jpeg, g._size = jpeg, (w, h)
+  got = g.once(timeout=0.5)
+  assert got == (jpeg, w, h)
+
+
 def test_a_source_that_will_not_open_gives_nothing_and_says_why():
   import time
 
@@ -388,6 +418,102 @@ def test_the_camera_stream_is_multipart_jpeg_and_stops_on_the_flag(monkeypatch, 
   assert out.count(b"--" + hudd.MJPEG_BOUNDARY.encode() + b"\r\n") == 3
   assert b"Content-Type: image/jpeg" in out and b"X-Frame-W: 64" in out
   assert out.endswith(b"\r\n")
+
+
+# ---- one frame, for a caller that is not a stream ----------------------------------------------
+
+class FakeGet:
+  """Stand-in for the handler, for the routes that write a body and not a stream."""
+
+  def __init__(self, path="/frame", off=None):
+    import io
+    self.path = path
+    self.headers = {}
+    self.wfile = io.BytesIO()
+    self.status = None
+    self.headers_out = {}
+    self.json = None
+    self.off_arg = off
+
+  def send_response(self, code):
+    self.status = code
+
+  def send_header(self, k, v):
+    self.headers_out[k] = v
+
+  def end_headers(self):
+    pass
+
+  def _json(self, code, obj):
+    self.status, self.json = code, obj
+
+
+def test_frame_is_one_jpeg_with_the_streams_headers(monkeypatch, tmp_path):
+  hudd = _load_hudd(monkeypatch)
+  monkeypatch.setattr(hudd, "OFF_FLAG", str(tmp_path / "hud_off"))
+  monkeypatch.setattr(hudd, "PARKCAM_OFF", str(tmp_path / "parkcam_off"))
+  jpeg = parkcam.encode(np.zeros((40, 64, 3), dtype=np.uint8))[0]
+
+  class G:
+    asked = None
+
+    def once(self, timeout=0.0):
+      G.asked = timeout
+      return (jpeg, 64, 40)
+
+  monkeypatch.setattr(hudd.parkcam, "grabber", lambda: G())
+
+  f = FakeGet()
+  hudd.H._frame(f)
+  assert f.status == 200
+  assert f.headers_out["Content-Type"] == "image/jpeg"
+  assert f.headers_out["Content-Length"] == str(len(jpeg))
+  assert (f.headers_out["X-Frame-W"], f.headers_out["X-Frame-H"]) == ("64", "40")
+  assert f.headers_out["Cache-Control"] == "no-store"
+  assert f.wfile.getvalue() == jpeg          # the bytes themselves, no multipart framing
+  assert b"--" not in f.wfile.getvalue()
+  assert G.asked == hudd.FRAME_WAIT_S        # one answer, and it waits for the camera rather than hangs
+
+
+def test_frame_says_off_rather_than_waiting_under_the_flags(monkeypatch, tmp_path):
+  hudd = _load_hudd(monkeypatch)
+  off = tmp_path / "hud_off"
+  monkeypatch.setattr(hudd, "OFF_FLAG", str(off))
+  monkeypatch.setattr(hudd, "PARKCAM_OFF", str(tmp_path / "parkcam_off"))
+  monkeypatch.setattr(hudd.parkcam, "grabber", lambda: pytest.fail("a flag must not open the camera"))
+
+  off.write_text("1")
+  f = FakeGet()
+  hudd.H._frame(f)
+  assert f.status == 503 and f.json["error"] == "off" and f.wfile.getvalue() == b""
+
+
+def test_frame_answers_no_frame_when_the_camera_has_given_none(monkeypatch, tmp_path):
+  hudd = _load_hudd(monkeypatch)
+  monkeypatch.setattr(hudd, "OFF_FLAG", str(tmp_path / "hud_off"))
+  monkeypatch.setattr(hudd, "PARKCAM_OFF", str(tmp_path / "parkcam_off"))
+
+  class G:
+    def once(self, timeout=0.0):
+      return None
+
+  monkeypatch.setattr(hudd.parkcam, "grabber", lambda: G())
+  f = FakeGet()
+  hudd.H._frame(f)
+  assert f.status == 503 and f.json["error"] == "no frame" and f.wfile.getvalue() == b""
+
+
+def test_frame_is_routed_and_not_a_stream(monkeypatch, tmp_path):
+  hudd = _load_hudd(monkeypatch)
+  seen = []
+  a, b = FakeGet("/frame"), FakeGet("/camera")
+  for f in (a, b):
+    f._frame = lambda f=f: seen.append("frame")
+    f._mjpeg = lambda f=f: seen.append("stream")
+  hudd.H.do_GET(a)
+  assert seen == ["frame"]
+  hudd.H.do_GET(b)
+  assert seen == ["frame", "stream"]
 
 
 # ---- the bay he is parking in ------------------------------------------------------------------

@@ -125,6 +125,21 @@ class Grabber:
     with self._lock:
       return None if self._jpeg is None else (self._jpeg, self._size[0], self._size[1])
 
+  def once(self, timeout=4.0):
+    """One frame for a caller that is not streaming: starts the grabber if it is stopped and waits up
+    to timeout for the newest (jpeg bytes, w, h), then None. This is the still picture hudd's GET
+    /frame serves, and the call any other canopy code can make for a single look at the road."""
+    self.touched()
+    self.start()
+    end = self.clock() + timeout
+    while True:
+      with self._lock:
+        if self._jpeg is not None:
+          return self._jpeg, self._size[0], self._size[1]
+      if self.clock() >= end:
+        return None
+      self.sleep(0.02)
+
   def _run(self):
     try:
       source = self._source_factory()
