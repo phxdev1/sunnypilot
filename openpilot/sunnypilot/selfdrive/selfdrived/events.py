@@ -303,20 +303,20 @@ EVENTS_SP: dict[int, dict[str, Alert | AlertCallbackType]] = {
       Priority.HIGH, VisualAlert.none, AudibleAlertSP.canopyRightBlindspot, 2.5),
   },
 
-  EventNameSP.canopyGarageStart: {
+  EventNameSP.canopyParkingStart: {
     ET.PERMANENT: Alert(
       "",
       "",
       AlertStatus.normal, AlertSize.none,
-      Priority.MID, VisualAlert.none, AudibleAlertSP.canopyGarage, 2.),
+      Priority.MID, VisualAlert.none, AudibleAlertSP.canopyParking, 2.),
   },
 
-  EventNameSP.canopyGarageEnd: {
+  EventNameSP.canopyParkingEnd: {
     ET.PERMANENT: Alert(
       "",
       "",
       AlertStatus.normal, AlertSize.none,
-      Priority.MID, VisualAlert.none, AudibleAlertSP.canopyGarageEnd, 2.),
+      Priority.MID, VisualAlert.none, AudibleAlertSP.canopyParkingEnd, 2.),
   },
 
   # A place he has taken the wheel back 2+ times: chime and Zia's heads-up; the banner carries the words

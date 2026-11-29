@@ -1,9 +1,9 @@
-"""Canopy parking modes on the comma screen: which one is on, and how its path looks.
+"""Canopy parking state on the comma screen: is Parking Mode on, and how its path looks.
 
-Garage mode draws the driving path as amber dashes; lot mode (scouting a lot for a space) as purple
-dots. Either way the path no longer looks like normal driving, so he can tell at a glance that a
-parking mode is on. The state comes from the live files garage.py (and lot mode) write on tmpfs,
-checked twice a second and read only when they change. A file older than STALE_S counts as off.
+One mode, one look: wherever it started (his garage spot, a lot, or a tap on the screen), the path
+stops looking like normal driving and turns to amber dashes, so he can tell at a glance that Parking
+Mode is on. The state comes from the live file parking.py writes on tmpfs, checked twice a second
+and read only when it changes. A file older than STALE_S counts as off.
 """
 import json
 import os
@@ -15,46 +15,41 @@ import pyray as rl
 from openpilot.sunnypilot.canopy import banner
 from openpilot.system.ui.lib.shader_polygon import draw_polygon
 
-LIVE = {"garage": os.path.join(banner.BANNER_DIR, "garage_live.json"),
-        "lot": os.path.join(banner.BANNER_DIR, "lot_live.json")}
+LIVE = os.path.join(banner.BANNER_DIR, "parking_live.json")
 CHECK_S = 0.5
 STALE_S = 5.0
 
 AMBER = rl.Color(255, 176, 46, 200)
-PURPLE = rl.Color(176, 120, 255, 200)
 # (color, on px, off px) measured along the path's centre line on screen
-LOOK = {"garage": (AMBER, 44, 26), "lot": (PURPLE, 12, 16)}
+LOOK = (AMBER, 44, 26)
 
 
 class CanopyMode:
   def __init__(self):
     self._next = 0.0
-    self._mt = {k: None for k in LIVE}
-    self._on = {k: False for k in LIVE}
-    self._t = {k: 0.0 for k in LIVE}
+    self._mt = None
+    self._on = False
+    self._t = 0.0
 
-  def current(self) -> str | None:
+  def current(self) -> bool:
+    """True while Parking Mode is on."""
     now = time.monotonic()
     if now >= self._next:
       self._next = now + CHECK_S
-      for k, p in LIVE.items():
-        try:
-          m = os.path.getmtime(p)
-        except OSError:
-          self._mt[k], self._on[k] = None, False
-          continue
-        if m != self._mt[k]:
-          self._mt[k] = m
+      try:
+        m = os.path.getmtime(LIVE)
+      except OSError:
+        self._mt, self._on = None, False
+      else:
+        if m != self._mt:
+          self._mt = m
           try:
-            with open(p) as f:
-              self._on[k] = bool(json.load(f).get("active"))
+            with open(LIVE) as f:
+              self._on = bool(json.load(f).get("active"))
           except (OSError, ValueError):
-            self._on[k] = False
-        self._t[k] = time.time() - m
-    for k in ("garage", "lot"):
-      if self._on[k] and self._t[k] < STALE_S:
-        return k
-    return None
+            self._on = False
+        self._t = time.time() - m
+    return self._on and self._t < STALE_S
 
 
 def dash_runs(pts: np.ndarray, on_px: float, off_px: float) -> list[np.ndarray]:
@@ -78,7 +73,7 @@ def dash_runs(pts: np.ndarray, on_px: float, off_px: float) -> list[np.ndarray]:
   return runs
 
 
-def draw_mode_path(rect: rl.Rectangle, pts: np.ndarray, mode: str) -> None:
-  color, on_px, off_px = LOOK[mode]
+def draw_mode_path(rect: rl.Rectangle, pts: np.ndarray) -> None:
+  color, on_px, off_px = LOOK
   for poly in dash_runs(pts, on_px, off_px):
     draw_polygon(rect, poly, color)

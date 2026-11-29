@@ -130,6 +130,8 @@ struct SelfdriveStateSP @0x81c2f05a394cf4af {
     canopyTroubleSpot @46;
     canopyCornerHandBack @47;
     canopyLotFull @48;
+    canopyParking @49;
+    canopyParkingEnd @50;
   }
 }
 
@@ -393,6 +395,8 @@ struct OnroadEventSP @0xda96579883444c35 {
     canopyTroubleSpot @38;
     canopyCornerHandBack @39;
     canopyLotFull @40;
+    canopyParkingStart @41;
+    canopyParkingEnd @42;
   }
 }
 

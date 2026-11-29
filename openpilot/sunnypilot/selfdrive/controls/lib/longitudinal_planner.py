@@ -20,8 +20,7 @@ from openpilot.sunnypilot.models.helpers import get_active_bundle
 from openpilot.sunnypilot.canopy.move_over import MoveOver
 from openpilot.sunnypilot.canopy.lane_drop import LaneDrop
 from openpilot.sunnypilot.canopy.red_light import RedLight
-from openpilot.sunnypilot.canopy.garage import GaragePark
-from openpilot.sunnypilot.canopy.lot import LotMode
+from openpilot.sunnypilot.canopy.parking import Parking
 from openpilot.sunnypilot.canopy.auto_resume import AutoResumeShadow
 from openpilot.sunnypilot.canopy.lane_hold import LaneHold
 from openpilot.sunnypilot.canopy.trouble_spot import TroubleSpots
@@ -45,8 +44,7 @@ class LongitudinalPlannerSP:
     self.lane_drop = LaneDrop()
     self.lane_hold = LaneHold()
     self.red_light = RedLight()
-    self.garage = GaragePark()
-    self.lot = LotMode()
+    self.parking = Parking()
     self.auto_resume = AutoResumeShadow()
     self.trouble = TroubleSpots()
     self.corner = CornerJudge()
@@ -115,19 +113,9 @@ class LongitudinalPlannerSP:
     except Exception:
       cloudlog.exception("canopy red light warning failed")
 
-    # Canopy: pulling into the garage at home: amber banner and path on the comma screen, a cue as it
-    # starts and ends (Reverse ends it at once). Shadow only: nothing steers.
-    try:
-      if self.garage.update(sm[self.resolver._gps_location_service], CS, CS.vEgo) and self.garage.last_event:
-        kind, info = self.garage.last_event
-        cloudlog.event(f"canopy_garage_{kind}", **info)
-        self.events_sp.add(custom.OnroadEventSP.EventName.canopyGarageStart if kind == "start"
-                           else custom.OnroadEventSP.EventName.canopyGarageEnd)
-    except Exception:
-      cloudlog.exception("canopy garage banner failed")
-
-    # Canopy: in a parking lot: purple banner and dotted path on the comma screen, logged as a visit
-    # (Reverse ends it at once, Park is a park). Shadow only: nothing steers.
+    # Canopy: Parking Mode, one mode for the home spot, a lot, or a tap on the car screen: amber
+    # banner and dashed path on the comma screen, a cue as it starts and ends (Reverse ends it at
+    # once). Shadow only: nothing steers.
     try:
       lane = None
       try:
@@ -135,17 +123,19 @@ class LongitudinalPlannerSP:
         lane = float(max(probs)) if len(probs) else None
       except Exception:
         lane = None
-      if self.lot.update(sm[self.resolver._gps_location_service], CS, CS.vEgo, lane_prob=lane) and self.lot.last_event:
-        kind, info = self.lot.last_event
-        cloudlog.event(f"canopy_lot_{kind}", **info)
-      if self.lot.cue is not None:
+      if self.parking.update(sm[self.resolver._gps_location_service], CS, CS.vEgo, lane_prob=lane) and self.parking.last_event:
+        kind, info = self.parking.last_event
+        cloudlog.event(f"canopy_parking_{kind}", **info)
+        self.events_sp.add(custom.OnroadEventSP.EventName.canopyParkingStart if kind == "start"
+                           else custom.OnroadEventSP.EventName.canopyParkingEnd)
+      if self.parking.cue is not None:
         # He is as far into this bay as he was the last time he parked here: one chime, no words.
-        cue, info = self.lot.cue
-        self.lot.cue = None
-        cloudlog.event("canopy_lot_cue", cue=cue, **info)
+        cue, info = self.parking.cue
+        self.parking.cue = None
+        cloudlog.event("canopy_parking_cue", cue=cue, **info)
         self.events_sp.add(custom.OnroadEventSP.EventName.canopyLotFull)
     except Exception:
-      cloudlog.exception("canopy lot banner failed")
+      cloudlog.exception("canopy parking mode failed")
 
     # Canopy: auto-resume from a stop, SHADOW ONLY. Logs where it would press RES (car ahead pulled
     # away, engaged, no pedals) and each green light read, next to when he actually moved off.

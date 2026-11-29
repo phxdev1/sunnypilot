@@ -1,8 +1,9 @@
-"""Parking release: when garage parking starts while he is learning, hand lateral back to him.
+"""Parking release: when parking at his own spot starts while he is learning, hand lateral back to him.
 
-garage.py drops a one-shot token when parking starts; mads.py polls it and sends the same event
-a real LKAS button press sends, so openpilot lateral turns OFF exactly as if he had pressed the
-button, and comes back only when he presses it again. Gas and brake stay his either way.
+parking.py drops a one-shot token when Parking Mode starts at the home spot; mads.py polls it and
+sends the same event a real LKAS button press sends, so openpilot lateral turns OFF exactly as if
+he had pressed the button, and comes back only when he presses it again. Gas and brake stay his
+either way. A lot or a tap never releases: RULES.md has parking as "you steer", home garage only.
 
 The switch is a plain file (/data/canopy/parking_release_on): no file, nothing happens.
 The token lives next to the banner on tmpfs.

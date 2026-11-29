@@ -1,8 +1,8 @@
 """Canopy status banner on the comma screen (state written by sunnypilot/canopy/banner.py).
 
 A small Lantern-style pill at the bottom of the camera view: dark panel, a cyan ring for
-info, an amber ring for a heads-up, an amber dashed ring for garage mode or a purple dotted ring
-for lot mode, one line of Wick text. It never covers a real openpilot
+info, an amber ring for a heads-up, an amber dashed ring while Parking Mode is on, one line of
+Wick text. It never covers a real openpilot
 alert: while one is showing (or animating out) the banner fades away. It never makes a sound.
 The state file is checked twice a second, read only when it changed.
 """
@@ -32,10 +32,9 @@ TEXT = rl.Color(240, 242, 245, 255)
 RING = {
   "info": rl.Color(108, 211, 240, 255),     # Lantern cyan
   "heads_up": rl.Color(255, 176, 46, 255),  # amber
-  "garage": rl.Color(255, 176, 46, 255),    # amber, dashed ring (garage mode)
-  "lot": rl.Color(176, 120, 255, 255),      # purple, dotted ring (lot mode)
+  "parking": rl.Color(255, 176, 46, 255),   # amber, dashed ring (Parking Mode)
 }
-RING_DASH = {"garage": (8, 0.6), "lot": (14, 0.35)}  # (pieces, share of each piece drawn)
+RING_DASH = {"parking": (8, 0.6)}  # (pieces, share of each piece drawn)
 
 
 class CanopyBanner(Widget):

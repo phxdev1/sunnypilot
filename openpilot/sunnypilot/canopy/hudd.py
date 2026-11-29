@@ -36,9 +36,10 @@ the tailnet and nowhere else (not from the LTE side, not from home Wi-Fi).
                 version matches its sha rule and that it is not in bad.json, then writes it to /data/canopy/heads/staged/.
                 Answers {"ok", "head_id"}. Staging only: it never touches active/, so nothing live changes.
    GET /heads   the decision heads on disk: live, shadow, staged, last_good and bad ids (canopy/heads.py).
-  GET /garage  live garage parking state (also on /events as {"type": "garage", ...}, 2/s
-  GET /lot     live lot parking state (also on /events as {"type": "lot", ...}), same shape
-               at most while parking, one final {"active": false, "reason"} at the end).
+  GET /parking live Parking Mode state (also on /events as {"type": "parking", ...}), 2/s
+               at most while parking, one final {"active": false, "reason"} at the end). It carries
+               "where" ("home"|"lot"|"tap") and "why" (the detector) but never a coordinate inside.
+  GET /garage, /lot  the same state, only while it is at the home spot or in a lot (older callers).
   /events also carries {"type": "cue", "slot", "sound": "custom"|"stock"|"silent", "played", "mph",
                "text", "lead_m"} each time a Canopy prompt fires, so Zia can speak only when the
                comma stayed silent and keep quiet right after a cue that already played.
@@ -229,11 +230,9 @@ _last = {"frame": None, "t": 0.0}
 _pump = {"err": None, "n": 0}
 _lead = {"state": False, "since": None}
 _banner = {"mtime": None, "last": None}
-_garage = {"mtime": None}
-_lot = {"mtime": None}
+_parking = {"mtime": None}
 _voice = {"mtime": None}
-GARAGE_LIVE = os.path.join(banner.BANNER_DIR, "garage_live.json")
-LOT_LIVE = os.path.join(banner.BANNER_DIR, "lot_live.json")
+PARKING_LIVE = os.path.join(banner.BANNER_DIR, "parking_live.json")
 
 
 def _live_state(path):
@@ -244,12 +243,20 @@ def _live_state(path):
     return None
 
 
+def parking_state():
+  return _live_state(PARKING_LIVE)
+
+
 def garage_state():
-  return _live_state(GARAGE_LIVE)
+  """The same parking state, only while it started at the home spot."""
+  st = parking_state()
+  return st if st is not None and st.get("where") == "home" else None
 
 
 def lot_state():
-  return _live_state(LOT_LIVE)
+  """The same parking state, only while it started in a lot."""
+  st = parking_state()
+  return st if st is not None and st.get("where") == "lot" else None
 
 
 def _live_event(path, box, kind):
@@ -267,12 +274,8 @@ def _live_event(path, box, kind):
   return json.dumps(dict(st, type=kind, params=params_snapshot()), separators=(",", ":"))
 
 
-def garage_event():
-  return _live_event(GARAGE_LIVE, _garage, "garage")
-
-
-def lot_event():
-  return _live_event(LOT_LIVE, _lot, "lot")
+def parking_event():
+  return _live_event(PARKING_LIVE, _parking, "parking")
 
 
 def voice_event():
@@ -655,7 +658,7 @@ def _pump_frames():
       next_banner = time.monotonic() + 0.5
       if _clients_ev and not os.path.exists(OFF_FLAG):
         try:
-          for ev in (banner_event(), garage_event(), lot_event(), voice_event()):
+          for ev in (banner_event(), parking_event(), voice_event()):
             if ev:
               publish(_clients_ev, ev)
         except Exception:
@@ -804,6 +807,8 @@ class H(BaseHTTPRequestHandler):
     path = self.path.split("?")[0]
     if path == "/banner":
       return self._json(200, {"banner": banner.current()})
+    if path == "/parking":
+      return self._json(200, {"parking": parking_state()})
     if path == "/garage":
       return self._json(200, {"garage": garage_state()})
     if path == "/lot":

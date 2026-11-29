@@ -329,10 +329,9 @@ class ModelRenderer(Widget, ModelRendererSP):
 
     path_pts = self._path.projected_points + np.array([self._rect.x, self._rect.y], dtype=np.float32)
 
-    # Canopy: a parking mode draws its own path (garage amber dashes, lot purple dots)
-    mode = self._canopy_mode.current()
-    if mode is not None:
-      draw_mode_path(self._rect, path_pts, mode)
+    # Canopy: Parking Mode draws its own path (amber dashes, wherever it started)
+    if self._canopy_mode.current():
+      draw_mode_path(self._rect, path_pts)
       return
 
     if ui_state.status == UIStatus.DISENGAGED:

@@ -14,6 +14,7 @@ from openpilot.selfdrive.ui.mici.onroad.navigation import NavigationPanel, PANEL
 from openpilot.selfdrive.ui.mici.onroad.confidence_ball import ConfidenceBall
 from openpilot.selfdrive.ui.mici.onroad.cameraview import CameraView
 from openpilot.selfdrive.ui.mici.onroad.canopy_banner import CanopyBanner
+from openpilot.selfdrive.ui.mici.onroad.parking_tap import ParkingTap
 from openpilot.system.ui.lib.application import FontWeight, gui_app, MousePos, MouseEvent, TextAlignment, TextAlignmentVertical
 from openpilot.system.ui.widgets.label import UnifiedLabel
 from openpilot.system.ui.widgets import Widget
@@ -183,6 +184,7 @@ class AugmentedRoadView(CameraView):
     self._driver_state_renderer = DriverStateRenderer()
     self._confidence_ball = ConfidenceBall()
     self._canopy_banner = CanopyBanner()
+    self._parking_tap = ParkingTap()
     self._offroad_label = UnifiedLabel("start the car to\nuse Canopy", 54, FontWeight.DISPLAY,
                                        text_color=rl.Color(255, 255, 255, int(255 * 0.9)),
                                        alignment=TextAlignment.CENTER,
@@ -206,6 +208,9 @@ class AugmentedRoadView(CameraView):
       self._offroad_label.set_text("start the car to\nuse Canopy")
 
   def _handle_mouse_release(self, mouse_pos: MousePos):
+    # A tap on "Tap to park" is that button's, not a tap on the view
+    if self._parking_tap.tapped():
+      return
     # Don't trigger click callback if bookmark was triggered
     if not self._bookmark_icon.interacting():
       super()._handle_mouse_release(mouse_pos)
@@ -272,6 +277,13 @@ class AugmentedRoadView(CameraView):
       self._canopy_banner.render(self._content_rect)
     except Exception:
       pass  # a status line must never take the driving view down
+
+    # Canopy: tap to park, bottom left and level with the banner. The chip is the whole interface.
+    try:
+      self._parking_tap.set_blocked(alert_to_render is not None)
+      self._parking_tap.render(self._parking_tap.place(self._content_rect))
+    except Exception:
+      pass  # a button must never take the driving view down
 
     # Draw fake rounded border
     rl.draw_rectangle_rounded_lines_ex(self._content_rect, 0.2 * 1.02, 10, 50, rl.BLACK)
