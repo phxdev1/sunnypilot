@@ -65,6 +65,24 @@ def test_round_trip_and_sanitising(tmp_path):
   assert signal_color.read(p)["state"] == "unknown", "an unknown state name is not a colour"
 
 
+def test_write_puts_the_read_on_the_bus(monkeypatch, tmp_path):
+  """The off-the-car channel: write() imports canopy's bus module by name, so a wrong module name went silent.
+  Every other test publishes with publish=False, which is how that stayed hidden."""
+  from openpilot.sunnypilot.canopy import bus as canopy_bus
+  sent = []
+
+  class FakeBus:
+    def publish(self, topic, data, key=None):
+      sent.append((topic, dict(data), key))
+      return True
+
+  monkeypatch.setattr(canopy_bus, "bus", lambda *a, **k: FakeBus())
+  p = str(tmp_path / "signal_color.json")
+  ev = signal_color.write("green", 0.8, 100.0, lat=33.4, lon=-111.7, path=p)
+  assert [t for t, _, _ in sent] == ["signal_color"], "the colour read never reached the bus"
+  assert sent[0][1] == ev and sent[0][2] == "ahead", "the bus payload is not the event on the key the map reads"
+
+
 def test_for_signal_rejects_weak_far_and_non_colour(tmp_path):
   p = fresh(tmp_path, conf=0.5)
   assert signal_color.for_signal(100.0, path=p) is None, "low confidence is not evidence"
