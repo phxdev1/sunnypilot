@@ -265,6 +265,66 @@ def test_the_masks_wait_for_a_calibrated_camera(monkeypatch, tmp_path):
   assert hudd.parking_view(sm, 10.0) is None
 
 
+class FakeBaySM(FakeSM):
+  """The same, plus a fix and a speed, which is what the bay outline needs."""
+
+  def __init__(self, bearing=0.0, vego=2.2, lat=33.4, lon=-111.9):
+    super().__init__()
+    self.recv_frame = {hudd_gps_name(): 1}
+    self._d[hudd_gps_name()] = types.SimpleNamespace(latitude=lat, longitude=lon, bearingDeg=bearing, hasFix=True)
+    self._d["carState"] = types.SimpleNamespace(vEgo=vego)
+
+
+def hudd_gps_name():
+  return "gpsLocation"
+
+
+def write_bay(path, lat=33.4, lon=-111.9, axis=0.0, radius=4.3):
+  path.write_text(json.dumps({"v": 1, "bays": [{"id": "axb0", "lat": lat + 0.000054, "lon": lon,
+                                                "axis_deg": axis, "visits": 9,
+                                                "spread_m": 2.89, "radius_m": radius}]}))
+
+
+def _bay_view(monkeypatch, tmp_path, sm, now):
+  import queue
+  hudd = _load_hudd(monkeypatch)
+  live = tmp_path / "parking_live.json"
+  live.write_text('{"active": true, "where": "lot"}')
+  monkeypatch.setattr(hudd, "PARKING_LIVE", str(live))
+  q = queue.Queue()
+  q.drive = True
+  monkeypatch.setattr(hudd, "_clients_ev", [q])
+  parks = tmp_path / "lot_bays.json"
+  write_bay(parks)
+  from openpilot.sunnypilot.canopy import parkcam
+  monkeypatch.setattr(parkcam, "BAYS_PATH", str(parks))
+  parkcam._BAYS["mtime"] = None
+  hudd._view["t"] = 0.0
+  hudd._bay_brg["deg"], hudd._bay_brg["t"] = None, 0.0
+  return hudd, hudd.parking_view(sm, now)
+
+
+def test_the_bay_outline_holds_the_heading_the_gps_could_still_see(monkeypatch, tmp_path):
+  """At a crawl the fix's bearing wanders: the outline keeps the last one taken above 1.5 mph."""
+  hudd, fast = _bay_view(monkeypatch, tmp_path, FakeBaySM(bearing=0.0, vego=2.2), 10.0)
+  assert fast is not None and "bay" in fast and len(fast["bay"]["sides"]) == 2
+
+  # creeping, with the bearing now pointing 90 degrees off: the held one draws the stall
+  hudd._view["t"] = 0.0
+  slow = hudd.parking_view(FakeBaySM(bearing=90.0, vego=0.2), 11.0)
+  assert slow is not None and "bay" in slow
+
+  # a parking later than the hold inherits nothing
+  hudd._view["t"] = 0.0
+  gone = hudd.parking_view(FakeBaySM(bearing=90.0, vego=0.2), 11.0 + hudd.BAY_BEARING_HOLD_S + 1.0)
+  assert gone is not None and "bay" not in gone
+
+
+def test_no_bay_outline_before_the_heading_is_known(monkeypatch, tmp_path):
+  _, v = _bay_view(monkeypatch, tmp_path, FakeBaySM(bearing=0.0, vego=0.2), 10.0)
+  assert v is not None and "bay" not in v      # still the model lines, just no stall outline
+
+
 def test_the_park_button_over_hudd_writes_one_request(tmp_path, monkeypatch):
   from openpilot.sunnypilot.canopy import parking
   hudd = _load_hudd(monkeypatch)

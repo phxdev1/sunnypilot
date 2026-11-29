@@ -89,6 +89,8 @@ STOP_HOLD_S = 2.0
 
 CUE_RADIUS_M = 1.5       # within this of a bay's learned stop point he is as far in as he was last time
 CUE_REARM_M = 4.0
+CUE_REARM_PAD_M = 2.5    # re-arm this far outside the radius, so a wide bay cannot chime on noise
+CUE_RADIUS_MAX_M = 10.0
 CUE_ALIGN_DEG = 35.0
 CUE_MAX_MPH = 8.0
 
@@ -262,7 +264,9 @@ class Parking:
       for b in (d.get("bays") or []) if isinstance(d, dict) else ():
         try:
           bays.append({"id": str(b["id"]), "lat": float(b["lat"]), "lon": float(b["lon"]),
-                       "axis": None if b.get("axis_deg") is None else float(b["axis_deg"])})
+                       "axis": None if b.get("axis_deg") is None else float(b["axis_deg"]),
+                       "radius": None if b.get("radius_m") is None else
+                       min(CUE_RADIUS_MAX_M, max(CUE_RADIUS_M, float(b["radius_m"])))})
         except (KeyError, TypeError, ValueError):
           continue
     except (OSError, ValueError, TypeError, AttributeError):
@@ -360,11 +364,17 @@ class Parking:
       return
     lat, lon = gps.latitude, gps.longitude
     for b in self.bays:
+      # A bay row is the mean of his stops there, and the car logs GPS at about 0.5 Hz, so the stops
+      # scatter a few metres around it (measured at 2.9 to 3.3 m rms over four bays from his drives).
+      # A fixed 1.5 m ring therefore misses the bay he actually stops in, so the ring is the bay's own
+      # measured scatter, and re-arming has to sit outside that or a noisy fix chimes twice.
+      radius = b.get("radius") or CUE_RADIUS_M
+      rearm = max(CUE_REARM_M, radius + CUE_REARM_PAD_M)
       d = dist_m(lat, lon, b["lat"], b["lon"])
-      if d > CUE_REARM_M:
+      if d > rearm:
         self.cued.discard(b["id"])
         continue
-      if d > CUE_RADIUS_M or b["id"] in self.cued:
+      if d > radius or b["id"] in self.cued:
         continue
       brg = getattr(gps, "bearingDeg", None)
       if b["axis"] is not None and brg is not None and angle_diff(float(brg), b["axis"]) > CUE_ALIGN_DEG:

@@ -88,9 +88,11 @@ def write_garage(path, heading=HOME_HEADING, zone=40.0):
   path.write_text(json.dumps({"lat": LAT, "lon": LON, "heading_deg": heading, "zone_m": zone}))
 
 
-def write_bays(path, lat=LAT, lon=LON, axis=0.0, ident="a0b0"):
-  path.write_text(json.dumps({"v": 1, "bays": [{"id": ident, "area": 0, "lat": lat, "lon": lon,
-                                                "axis_deg": axis, "visits": 3}]}))
+def write_bays(path, lat=LAT, lon=LON, axis=0.0, ident="a0b0", radius=None):
+  bay = {"id": ident, "area": 0, "lat": lat, "lon": lon, "axis_deg": axis, "visits": 3}
+  if radius is not None:
+    bay["radius_m"] = radius
+  path.write_text(json.dumps({"v": 1, "bays": [bay]}))
 
 
 def tap(path, i=1):
@@ -346,6 +348,47 @@ def test_cue_rearms_after_he_moves_away_and_comes_back(ctx):
   ctx.m.update(Gps(LAT - 0.00006, LON), CS(), 1.34, now=1003.0)     # 6 m away, re-arms
   ctx.m.update(Gps(), CS(), 1.34, now=1004.0)
   assert ctx.m.cue is not None
+
+
+def test_the_cue_ring_is_the_bay_own_measured_scatter(ctx):
+  """A bay learned from 0.5 Hz GPS scatters 2.9 to 3.3 m rms, so 3 m off its mean is still the bay."""
+  write_index(ctx.idx)
+  write_bays(ctx.bays, radius=4.9)
+  start_lot(ctx.m)
+  ctx.m.update(Gps(LAT - 0.000027, LON), CS(), 1.34, now=1002.0)   # about 3 m south
+  assert ctx.m.cue is not None
+
+
+def test_a_bay_without_a_radius_keeps_the_old_1_5_m_ring(ctx):
+  write_index(ctx.idx)
+  write_bays(ctx.bays)
+  start_lot(ctx.m)
+  ctx.m.update(Gps(LAT - 0.000027, LON), CS(), 1.34, now=1002.0)
+  assert ctx.m.cue is None
+
+
+def test_a_wide_bay_rearms_outside_its_own_ring(ctx):
+  """Re-arming inside the ring would chime again on the same approach, on GPS noise alone."""
+  write_index(ctx.idx)
+  write_bays(ctx.bays, radius=4.9)
+  start_lot(ctx.m)
+  ctx.m.update(Gps(), CS(), 1.34, now=1002.0)
+  assert ctx.m.cue is not None
+  ctx.m.cue = None
+  ctx.m.update(Gps(LAT - 0.000027, LON), CS(), 1.34, now=1003.0)   # 3 m away, inside the ring
+  assert ctx.m.cue is None
+  ctx.m.update(Gps(LAT - 0.00008, LON), CS(), 1.34, now=1004.0)   # about 9 m away, outside
+  ctx.m.update(Gps(), CS(), 1.34, now=1005.0)
+  assert ctx.m.cue is not None
+
+
+def test_a_radius_beyond_the_cap_is_clamped(ctx):
+  from openpilot.sunnypilot.canopy import parking
+  write_index(ctx.idx)
+  write_bays(ctx.bays, radius=99.0)
+  start_lot(ctx.m)
+  ctx.m.update(Gps(), CS(), 1.34, now=1002.0)
+  assert ctx.m.bays[0]["radius"] == parking.CUE_RADIUS_MAX_M
 
 
 def test_no_cue_when_facing_the_wrong_way(ctx):

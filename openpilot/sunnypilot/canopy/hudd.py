@@ -776,7 +776,7 @@ def parking_view(sm, now) -> dict | None:
     g = None
   if g is not None:
     try:
-      b = parkcam.bay_overlay(g.latitude, g.longitude, getattr(g, "bearingDeg", None),
+      b = parkcam.bay_overlay(g.latitude, g.longitude, _bay_bearing(sm, g, now),
                               parkcam.bays(), conf, view, lift=path_z)
       if b is not None:
         m["bay"] = _flat_bay(b)
@@ -788,6 +788,29 @@ def parking_view(sm, now) -> dict | None:
 
 
 _view = {"t": 0.0}
+_bay_brg = {"deg": None, "t": 0.0}
+BAY_BEARING_MPH = 1.5   # under this the GPS bearing is noise: it is the heading of a creeping car
+BAY_BEARING_HOLD_S = 60.0
+
+
+def _bay_bearing(sm, gps, now):
+  """The heading for the bay outline: his, but only the part the GPS can actually tell.
+
+  At a crawl the fix's bearing wanders by tens of degrees, and the outline is drawn from it, so the
+  stall would swing across the picture or drop out on alignment. Hold the last bearing taken above
+  BAY_BEARING_MPH (the same gate the home spot uses) and forget it after BAY_BEARING_HOLD_S, so a
+  parking in another lot cannot inherit it.
+  """
+  try:
+    mph = float(sm["carState"].vEgo) * 2.23694
+  except Exception:
+    mph = None          # no speed to judge by: take the bearing rather than invent a gate
+  brg = getattr(gps, "bearingDeg", None)
+  if brg is not None and (mph is None or mph >= BAY_BEARING_MPH) and float(brg) == float(brg):
+    _bay_brg["deg"], _bay_brg["t"] = float(brg), now
+  if _bay_brg["deg"] is None or now - _bay_brg["t"] > BAY_BEARING_HOLD_S:
+    return None
+  return _bay_brg["deg"]
 
 
 class H(BaseHTTPRequestHandler):

@@ -7,6 +7,7 @@ source and the event clients are faked; parking.py, parkcam.py, hudd's handlers 
 framing are the shipped code.
 """
 import json
+import math
 import os
 import threading
 import time
@@ -296,6 +297,51 @@ def test_park_button_to_last_frame(ses, monkeypatch):
   finally:
     srv.shutdown()
     srv.server_close()
+
+
+def _lot_index(path, lat=LAT, lon=LON, half=0.002):
+  """One mapped parking area around the car, in the shape build_index.py writes."""
+  pts = [(lon - half, lat - half), (lon + half, lat - half), (lon + half, lat + half), (lon - half, lat + half)]
+  flat = [int(round(x * 1e5)) for p in pts for x in p]
+  flat += flat[:2]
+  cell = 0.01
+  lons, lats = flat[0::2], flat[1::2]
+  cells = {}
+  for cy in range(math.floor(min(lats) / 1e5 / cell), math.floor(max(lats) / 1e5 / cell) + 1):
+    for cx in range(math.floor(min(lons) / 1e5 / cell), math.floor(max(lons) / 1e5 / cell) + 1):
+      cells.setdefault(f"{cx},{cy}", []).append(0)
+  path.write_text(json.dumps({"cell_deg": cell, "polys": [flat], "cells": cells}))
+
+
+def test_a_mapped_lot_starts_the_mode_and_the_stalls_ride_the_masks(ses, monkeypatch):
+  """The lot way in, end to end: creep inside a mapped area, the mode starts as "lot", the head
+  unit's event says so (which is what opens its sheet), and the masks carry his bay in that lot."""
+  _lot_index(ses.idx)
+  q = type("Q", (), {"drive": True})()
+  monkeypatch.setattr(ses.hudd, "_clients_ev", [q])
+  car = (LAT, LON)
+  bays = ses.idx.parent / "lot_bays.json"
+  bays.write_text(json.dumps({"v": 1, "bays": [{"id": "axb0", "lat": car[0] + 6.0 / 111132.0, "lon": car[1],
+                                                "axis_deg": 0.0, "visits": 9, "spread_m": 2.89,
+                                                "radius_m": 4.3}]}))
+  monkeypatch.setattr(ses.hudd.parkcam, "BAYS_PATH", str(bays))
+  monkeypatch.setattr(ses.hudd.parkcam, "_BAYS", {"mtime": None, "list": []})
+
+  assert ses.m.update(Gps(), CS(), 1.34, now=1000.0) in (True, False)
+  assert ses.m.update(Gps(), CS(), 1.34, now=1000.0 + parking.LOT_HOLD_S + 0.1) is True
+  assert ses.m.active and ses.m.where == "lot" and ses.m.trigger == "lot_map"
+
+  ev = json.loads(ses.hudd.parking_event())
+  assert ev["type"] == "parking" and ev["active"] is True and ev["where"] == "lot"
+  assert "lat" not in ev and "lon" not in ev        # the head unit opens its sheet on this line
+
+  gps = Gps(brg=0.0)
+  ses.hudd._view["t"] = 0.0
+  pv = ses.hudd.parking_view(SM(gps=gps, key=ses.hudd._GPS), 1001.0)
+  assert pv is not None and pv["path"] and len(pv["lanes"]) == 4
+  bay = pv.get("bay")
+  assert bay is not None and bay["id"] == "axb0" and abs(bay["dist_m"] - 6.0) < 0.5
+  assert app_line(bay["stop"]) and all(app_line(s) for s in bay["sides"])
 
 
 def test_the_camera_closes_on_hud_off_too(ses, monkeypatch):
