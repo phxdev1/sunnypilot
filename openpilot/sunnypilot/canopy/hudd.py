@@ -723,12 +723,34 @@ def _pump_frames():
 PARKVIEW_S = 0.2   # masks with the camera: 5 a second while Parking Mode is on
 
 
+def _flat(pts):
+  """[[x, y] | None] to the car app's [x, y, null, ...]: one flat list, a null breaking the line.
+
+  The app's line reader (canopy/CanopyState.line) takes flat pairs; the projection hands back
+  pairs, so this is where the two meet.
+  """
+  out = []
+  for p in pts or ():
+    if p is None:
+      out.append(None)
+    else:
+      out.extend([p[0], p[1]])
+  return out
+
+
+def _flat_bay(b):
+  """The bay outline in the same flat form, and still no coordinate of the car."""
+  return {"id": b["id"], "dist_m": b["dist_m"], "stop": _flat(b["stop"]),
+          "sides": [_flat(s) for s in b["sides"]]}
+
+
 def parking_view(sm, now) -> dict | None:
   """The masks over the camera while Parking Mode is on (canopy/parkcam.py), or None.
 
   Normalized image coordinates of the road camera, so the head unit draws them over the frames at
   whatever size it shows. The same model plan the comma's own screen draws, nothing extra; no
-  coordinate of the car, and nothing from the frames but the lines.
+  coordinate of the car, and nothing from the frames but the lines. With a learned bay at hand, its
+  stop line and two sides ride along as "bay": where the space is, which is the point of the view.
   """
   st = parking_state()
   if not st or not st.get("active") or not any(getattr(q, "drive", False) for q in _clients_ev):
@@ -745,6 +767,21 @@ def parking_view(sm, now) -> dict | None:
   m = parkcam.mask_lines(sm["modelV2"], conf, view, path_z=path_z)
   if m is None:
     return None
+  m["path"] = _flat(m["path"])
+  m["lanes"] = [_flat(ln) for ln in m["lanes"]]
+  m["edges"] = [_flat(e) for e in m["edges"]]
+  try:
+    g = sm[_GPS] if sm.recv_frame[_GPS] > 0 and sm[_GPS].hasFix else None
+  except Exception:
+    g = None
+  if g is not None:
+    try:
+      b = parkcam.bay_overlay(g.latitude, g.longitude, getattr(g, "bearingDeg", None),
+                              parkcam.bays(), conf, view, lift=path_z)
+      if b is not None:
+        m["bay"] = _flat_bay(b)
+    except Exception:
+      pass  # an outline is an extra: never a reason to drop the frame
   m["type"] = "parking_view"
   m["t"] = round(time.time(), 2)
   return m

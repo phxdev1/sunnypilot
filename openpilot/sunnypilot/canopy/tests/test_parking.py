@@ -474,3 +474,40 @@ def test_tap_visit_ends_when_he_drives_away_from_it(ctx):
   assert ctx.m.update(Gps(), CS(), 1.0, now=1000.0) is True
   assert ctx.m.update(Gps(LAT + 0.005, LON), CS(), 1.0, now=1002.0) is True  # 555 m on
   assert not ctx.m.active and ctx.m.last_event[1]["reason"] == "drove_off"
+
+
+# ---- a tap never cancels a mode the comma started ----------------------------------------------
+
+def test_a_tap_does_not_end_a_lot_mode(ctx):
+  """The head unit's Stop puts its camera away; it must not cancel a parking the comma started."""
+  write_index(ctx.idx)
+  start_lot(ctx.m)
+  assert ctx.m.active and ctx.m.where == "lot"
+  tap(ctx.req, 1)
+  assert ctx.m.update(Gps(), CS(), 2.2, now=1001.7) is False
+  assert ctx.m.active and ctx.m.where == "lot"          # still parking
+  assert json.loads(ctx.live.read_text())["active"] is True
+  # and the visit still ends the way a lot visit ends
+  assert ctx.m.update(Gps(), CS("park"), 0.0, now=1004.0) is True
+  assert ctx.m.last_event[1]["reason"] == "parked"
+
+
+def test_a_tap_does_not_end_a_home_spot_mode(ctx):
+  write_garage(ctx.garage)
+  ctx.m.update(Gps(), CS(), 2.2, now=1000.0)
+  assert ctx.m.update(Gps(), CS(), 2.2, now=1001.2) is True
+  assert ctx.m.active and ctx.m.where == "home"
+  tap(ctx.req, 1)
+  assert ctx.m.update(Gps(), CS(), 2.2, now=1001.4) is False
+  assert ctx.m.active and ctx.m.where == "home"
+  assert ctx.m.update(Gps(), CS("park"), 0.0, now=1003.0) is True
+  assert ctx.m.last_event[1]["reason"] == "parked"
+
+
+def test_a_tap_still_ends_a_tapped_visit(ctx):
+  """The one mode his press owns keeps working, so Stop still means something there."""
+  tap(ctx.req, 1)
+  assert ctx.m.update(None, CS(), 1.0, now=1000.0) is True
+  tap(ctx.req, 2)
+  assert ctx.m.update(None, CS(), 1.0, now=1000.0 + parking.TAP_GAP_S + 0.1) is True
+  assert not ctx.m.active and ctx.m.last_event[1]["reason"] == "tap"

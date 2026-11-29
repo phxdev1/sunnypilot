@@ -48,6 +48,28 @@ def frames_from(raw: bytes, boundary: str = "canopyframe"):
     pos = end + 4 + n
 
 
+def app_line(flat):
+  """canopy/CanopyState.line as the head unit reads it: flat [x, y, null, ...] to segments of pairs."""
+  segs, cur, i = [], [], 0
+  while i < len(flat):
+    x = flat[i]
+    if x is None:
+      if len(cur) >= 2:
+        segs.append(cur)
+      cur = []
+      i += 1
+      continue
+    if not isinstance(x, (int, float)) or i + 1 >= len(flat) or not isinstance(flat[i + 1], (int, float)):
+      cur = []
+      i += 2
+      continue
+    cur.append((x, flat[i + 1]))
+    i += 2
+  if len(cur) >= 2:
+    segs.append(cur)
+  return segs
+
+
 def _jpeg(w=64, h=40):
   return parkcam.encode(np.zeros((h, w, 3), dtype=np.uint8))[0]
 
@@ -68,9 +90,9 @@ class CS:
 
 
 class SM:
-  """The services hudd reads for the masks."""
+  """The services hudd reads for the masks, plus a fix when one is asked for."""
 
-  def __init__(self, cal="calibrated"):
+  def __init__(self, cal="calibrated", gps=None, key=None):
     z = (0, 0, 0, 0, 0)
 
     def ln(ys):
@@ -83,6 +105,11 @@ class SM:
       "modelV2": types.SimpleNamespace(position=ln((0,) * 5), laneLines=[ln((v,) * 5) for v in (-5.4, -1.8, 1.8, 5.4)],
                                        roadEdges=[ln((-6.0,) * 5), ln((6.0,) * 5)], laneLineProbs=[0.91, 0.88, 0.42, 0.31]),
     }
+
+    self.recv_frame = {}
+    if gps is not None:
+      self._d[key] = gps
+      self.recv_frame[key] = 1
 
   def __getitem__(self, k):
     return self._d[k]
@@ -221,7 +248,11 @@ def test_park_button_to_last_frame(ses, monkeypatch):
     pv = ses.hudd.parking_view(SM(), 2000.0)
     assert pv["type"] == "parking_view" and (pv["w"], pv["h"]) == (1928, 1208)
     assert pv["path"] and len(pv["lanes"]) == 4 and len(pv["edges"]) == 2
-    for p in [x for x in pv["path"] if x] + [y for ln in pv["lanes"] + pv["edges"] for y in ln if y]:
+    pairs = [(pv["path"][i], pv["path"][i + 1]) for i in range(0, len(pv["path"]) - 1, 2)
+             if pv["path"][i] is not None and pv["path"][i + 1] is not None]
+    for ln in pv["lanes"] + pv["edges"]:
+      pairs += [(ln[i], ln[i + 1]) for i in range(0, len(ln) - 1, 2) if ln[i] is not None and ln[i + 1] is not None]
+    for p in pairs:
       assert -0.2 <= p[0] <= 1.2 and -0.2 <= p[1] <= 1.2   # just off frame is kept, so a line stays whole
     assert "lat" not in pv and "lon" not in pv
 
@@ -378,3 +409,74 @@ def test_masks_need_an_active_parking_a_car_app_and_a_calibrated_camera(ses, mon
   monkeypatch.setattr(ses.hudd, "_clients_ev", [q])
   ses.hudd._view["t"] = 0.0
   assert ses.hudd.parking_view(SM(cal="calibrating"), 10.0) is None
+
+
+# ---- the masks as the head unit reads them -------------------------------------------------------
+
+def test_the_masks_go_out_in_the_flat_form_the_app_parses(ses, monkeypatch):
+  """The app's line reader takes [x, y, null, ...]; the projection hands back pairs, so the join
+  between the two is the thing that breaks silently. Read the payload with the app's own rules."""
+  q = type("Q", (), {"drive": True})()
+  monkeypatch.setattr(ses.hudd, "_clients_ev", [q])
+  tap(ses.req)
+  ses.m.update(None, CS(), 1.0, now=1000.0)
+  ses.hudd._view["t"] = 0.0
+  pv = ses.hudd.parking_view(SM(), 2000.0)
+
+  for k in ("path", "lanes", "edges"):
+    flat = pv[k] if k != "path" else pv["path"]
+    groups = [flat] if k != "path" else [flat]
+    if k != "path":
+      groups = flat
+    for g in groups:
+      assert all(v is None or isinstance(v, (int, float)) for v in g), f"{k} must be flat numbers and nulls"
+      assert not any(isinstance(v, list) for v in g), f"{k} must not be nested pairs"
+
+  segs = app_line(pv["path"])
+  assert segs and all(len(s) >= 2 for s in segs)          # the path draws as a line, not as nothing
+  assert len(pv["lanes"]) == 4 and all(isinstance(ln, list) for ln in pv["lanes"])
+  assert all(len(app_line(ln)) <= 1 for ln in pv["lanes"])   # one segment each, from the model's 5 points
+  assert len(pv["edges"]) == 2
+
+
+def test_the_bay_outline_rides_with_the_masks(ses, monkeypatch):
+  """His own bay, ahead and pointing the way he is: a stop line and two sides beside the masks."""
+  import math
+  q = type("Q", (), {"drive": True})()
+  monkeypatch.setattr(ses.hudd, "_clients_ev", [q])
+  car = (33.4000, -111.9000)
+  north = 6.0
+  b = {"v": 1, "bays": [{"id": "a0b0", "lat": car[0] + north / 111132.0,
+                         "lon": car[1], "axis_deg": 0.0, "visits": 3}]}
+  bays = ses.hudd.parkcam.bays.__globals__
+  import tempfile, os
+  d = tempfile.mkdtemp()
+  p = os.path.join(d, "lot_bays.json")
+  with open(p, "w") as f:
+    json.dump(b, f)
+  monkeypatch.setattr(ses.hudd.parkcam, "BAYS_PATH", p)
+  monkeypatch.setattr(ses.hudd.parkcam, "_BAYS", {"mtime": None, "list": []})
+  gps = types.SimpleNamespace(latitude=car[0], longitude=car[1], hasFix=True, bearingDeg=0.0)
+
+  tap(ses.req)
+  ses.m.update(None, CS(), 1.0, now=1000.0)
+  ses.hudd._view["t"] = 0.0
+  pv = ses.hudd.parking_view(SM(gps=gps, key=ses.hudd._GPS), 2000.0)
+  bay = pv.get("bay")
+  assert bay is not None, "the bay beside the masks"
+  assert bay["id"] == "a0b0" and abs(bay["dist_m"] - 6.0) < 0.3
+  assert set(bay) == {"id", "dist_m", "stop", "sides"}
+  assert "lat" not in pv["bay"] and "lon" not in pv["bay"]
+  assert len(app_line(bay["stop"])) == 1 and len(bay["stop"]) == 4   # one line, two ends
+  assert len(bay["sides"]) == 2 and all(app_line(s) for s in bay["sides"])
+
+  # with no fix there is no bay: an outline from a bearing he does not have would be a lie
+  ses.hudd._view["t"] = 0.0
+  assert "bay" not in ses.hudd.parking_view(SM(), 2000.1)
+  # and with the bay behind him there is none either
+  b["bays"][0]["axis_deg"] = 180.0
+  with open(p, "w") as f:
+    json.dump(b, f)
+  monkeypatch.setattr(ses.hudd.parkcam, "_BAYS", {"mtime": None, "list": []})
+  ses.hudd._view["t"] = 0.0
+  assert "bay" not in ses.hudd.parking_view(SM(gps=gps, key=ses.hudd._GPS), 2000.2)

@@ -14,7 +14,9 @@ One mode, four ways in. Any of these held for its hold starts it, wherever he is
     (a stop, the wheel worked, both inside the last MANEUVER_WINDOW_S).
   tap: he taps "Tap to park" on the car screen (mici/onroad/parking_tap.py writes
     /dev/shm/canopy/parking_request.json); starts at once, under TAP_MAX_MPH, no map needed, and a
-    second tap ends it. No GPS needed either.
+    second tap ends it. No GPS needed either. A tap never ends a home-spot or mapped-lot mode the
+    comma started: those are not his press to make, and the head unit's Stop only puts its camera
+    away.
 
 Ends on Park (parked), on Reverse at once (Mark, Nov 26: no blind reverse parking; the mode is
 forward-only, nose-in), when he drives off (past the home spot's EXIT_M, over EXIT_MPH, out of the
@@ -441,7 +443,9 @@ class Parking:
     # A tap on the car screen starts it or ends it, GPS or not.
     if self._tap_request(now, wall):
       if self.active:
-        if now - (self.started_at or now) >= TAP_GAP_S:  # a second tap on the same press is not an end
+        # A tap ends only a tapped visit. A home-spot or lot parking was not his press to make, and
+        # the head unit's Stop puts the camera away without meaning to cancel the mode.
+        if self.where == "tap" and now - (self.started_at or now) >= TAP_GAP_S:  # a second press on the same tap is not an end
           self._end("tap", now, wall, gps)
           return True
       elif gear == "drive" and mph < TAP_MAX_MPH:

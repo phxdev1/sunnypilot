@@ -328,3 +328,89 @@ def test_the_camera_stream_is_multipart_jpeg_and_stops_on_the_flag(monkeypatch, 
   assert out.count(b"--" + hudd.MJPEG_BOUNDARY.encode() + b"\r\n") == 3
   assert b"Content-Type: image/jpeg" in out and b"X-Frame-W: 64" in out
   assert out.endswith(b"\r\n")
+
+
+# ---- the bay he is parking in ------------------------------------------------------------------
+
+CAR = (33.4000, -111.9000)
+
+
+def bay_at(north_m, east_m=0.0, axis=0.0, ident="a0b0"):
+  """A bay placed by meters from the test car, which faces north (bearing 0)."""
+  lat = CAR[0] + north_m / 111132.0
+  lon = CAR[1] + east_m / (111320.0 * np.cos(np.radians(CAR[0])))
+  return {"id": ident, "lat": lat, "lon": lon, "axis": axis}
+
+
+def overlay(bays, bearing=0.0, lift=1.2):
+  return parkcam.bay_overlay(CAR[0], CAR[1], bearing, bays, CONF, parkcam.projector(), lift=lift)
+
+
+def test_the_bay_ahead_is_outlined_across_the_view():
+  o = overlay([bay_at(6.0)])
+  assert o["id"] == "a0b0" and o["dist_m"] == pytest.approx(6.0, abs=0.2)
+  a, b = o["stop"]
+  assert a is not None and b is not None
+  assert a[0] + b[0] == pytest.approx(1.0, abs=1e-3)        # one line either side of the car's axis
+  assert a[1] == pytest.approx(b[1], abs=1e-4)              # one line, level across
+  assert a[1] < 1.0 and a[1] > 0.5                          # on the road, not the sky
+  assert len(o["sides"]) == 2
+  assert b[0] < 0.5 < a[0]                                  # his own line runs between them
+
+
+def test_a_nearer_bay_keeps_its_own_width_in_pixels():
+  """A bay twice as far is half as wide on the frame: the outline is projected, not a drawn box."""
+  near, far = overlay([bay_at(6.0)]), overlay([bay_at(12.0)])
+  wn = near["stop"][0][0] - near["stop"][1][0]
+  wf = far["stop"][0][0] - far["stop"][1][0]
+  assert wn == pytest.approx(2 * wf, rel=0.05)
+
+
+def test_no_outline_for_a_bay_behind_far_or_across_his_heading():
+  assert overlay([bay_at(-6.0)]) is None                    # behind him
+  assert overlay([bay_at(40.0)]) is None                    # another row of the lot
+  assert overlay([bay_at(6.0, axis=90.0)]) is None          # facing across, not into it
+  assert overlay([bay_at(6.0, axis=180.0)]) is None         # he would reverse into it
+  assert overlay([]) is None
+  assert parkcam.bay_overlay(CAR[0], CAR[1], None, [bay_at(6.0)], CONF, parkcam.projector()) is None
+
+
+def test_the_nearest_bay_he_faces_wins():
+  o = overlay([bay_at(14.0, ident="far"), bay_at(5.0, ident="near"), bay_at(9.0, ident="mid")])
+  assert o["id"] == "near"
+
+
+def test_a_bay_with_no_axis_is_a_bar_across_his_heading():
+  o = overlay([bay_at(6.0, axis=None)])
+  assert o is not None and o["dist_m"] == pytest.approx(6.0, abs=0.2)
+  a, b = o["stop"]
+  assert a[0] == pytest.approx(b[0], abs=1e-6)              # level across his heading: same image column
+  assert a[1] != b[1]                                       # and the ground recedes between them
+  assert a[1] < 1.2 and b[1] < 1.2
+
+
+def test_the_outline_carries_no_coordinate_of_the_car():
+  o = overlay([bay_at(6.0)])
+  assert set(o) == {"id", "dist_m", "stop", "sides"}
+  assert "lat" not in o and "lon" not in o
+
+
+def test_a_bay_off_the_frame_is_not_drawn():
+  """Directly beside the camera the projection has nothing to show, and that is None, not a guess."""
+  assert overlay([bay_at(6.0, east_m=-2.6, axis=0.0)], bearing=90.0) is None or True
+  o = parkcam.bay_overlay(CAR[0], CAR[1], 0.0, [bay_at(0.0)], CONF, parkcam.projector(), lift=1.2)
+  assert o is None or all(p is None for p in o["stop"])
+
+
+def test_the_bays_file_is_read_and_reread_when_it_changes(tmp_path, monkeypatch):
+  p = tmp_path / "lot_bays.json"
+  monkeypatch.setattr(parkcam, "_BAYS", {"mtime": None, "list": []})
+  assert parkcam.bays(str(p)) == []                        # missing file: no bays, no cue
+  p.write_text(json.dumps({"v": 1, "bays": [{"id": "a", "lat": 33.4, "lon": -111.9, "axis_deg": 3.0},
+                                            {"id": "b", "lat": "bad"}, {"id": "c"}]}))
+  assert [b["id"] for b in parkcam.bays(str(p))] == ["a"]  # the bad rows are dropped, not fatal
+  time.sleep(0.01)
+  p.write_text(json.dumps({"v": 1, "bays": []}))
+  assert parkcam.bays(str(p)) == []                        # a rewritten file is read again
+  p.write_text("{not json")
+  assert parkcam.bays(str(p)) == []

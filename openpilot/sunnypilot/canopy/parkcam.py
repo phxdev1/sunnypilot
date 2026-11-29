@@ -17,6 +17,9 @@ Two pieces, both display only, neither in the driving loop:
            rot_from_euler(rpyCalib) on the model points), so the lines land where openpilot's do.
            Nothing here touches control: it is the same plan the screen already shows.
 """
+import json
+import math
+import os
 import threading
 import time
 
@@ -32,8 +35,16 @@ IDLE_S = 20.0          # with no client for this long, the grabber stops and enc
 # The model's path points are dense near the car; the masks keep every other one past the first few.
 MASK_IDX = [0, 1, 2, 3, 4, 5, 6, 8, 10, 12, 14, 16, 18, 20, 23, 26, 29, 32]
 
+# The bay he parks in (lotcam/bays.py): its learned stop point and the way he was facing there.
+BAYS_PATH = "/data/canopy/lot_bays.json"
+BAY_HALF_M = 1.3       # half a stall: the lines either side of the space
+BAY_DEPTH_M = 5.5      # stop line back to the aisle
+BAY_SHOW_M = 22.0      # only the bay he is at; further than this is somebody else's space
+BAY_ALIGN_DEG = 60.0   # the bay he is heading into, not the one behind him
+
 _GRAB = {}
 _GRAB_LOCK = threading.Lock()
+_BAYS = {"mtime": None, "list": []}
 
 
 def bgr(buf):
@@ -217,3 +228,91 @@ def mask_lines(model, conf, view, path_z=0.0):
     "lane_probs": [round(float(p), 2) for p in getattr(model, "laneLineProbs", [])],
     "edges": [project_points(_line(e, MASK_IDX), conf, view) for e in list(getattr(model, "roadEdges", []))[:2]],
   }
+
+
+# ---- the bay he is parking in ------------------------------------------------------------------
+
+def bays(path: str | None = None):
+  """His own bays (lotcam/bays.py), re-read when the file changes. [] when there is none."""
+  path = BAYS_PATH if path is None else path
+  try:
+    m = os.path.getmtime(path)
+  except OSError:
+    return []
+  if m != _BAYS["mtime"]:
+    out = []
+    try:
+      with open(path) as f:
+        d = json.load(f)
+      for b in (d.get("bays") or []) if isinstance(d, dict) else ():
+        try:
+          out.append({"id": str(b["id"]), "lat": float(b["lat"]), "lon": float(b["lon"]),
+                      "axis": None if b.get("axis_deg") is None else float(b["axis_deg"])})
+        except (KeyError, TypeError, ValueError):
+          continue
+    except (OSError, ValueError, TypeError, AttributeError):
+      out = []
+    _BAYS["mtime"], _BAYS["list"] = m, out
+  return _BAYS["list"]
+
+
+def _offsets(lat1: float, lon1: float, lat2: float, lon2: float):
+  """East and north meters between two points. Flat ground, which is all a stall needs."""
+  north = (lat2 - lat1) * 111132.0
+  east = (lon2 - lon1) * 111320.0 * math.cos(math.radians(lat1))
+  return east, north
+
+
+def bay_overlay(lat, lon, bearing, bay_list, conf, view, lift=0.0, half=BAY_HALF_M,
+                depth=BAY_DEPTH_M, show_m=BAY_SHOW_M, align_deg=BAY_ALIGN_DEG):
+  """The bay he is heading into, as its stop line and two sides in normalized image coordinates.
+
+  The nearest bay ahead within `show_m`, pointing within `align_deg` of his heading. Car frame is
+  x forward and y left, as the projection takes it; the lines are lifted onto the road by `lift`,
+  the same height the UI lifts the model path by. None when there is no bay, no fix, or the bay is
+  behind him: a stall outline drawn from a bearing he no longer has would be a lie.
+  """
+  if not bay_list or bearing is None or lat is None or lon is None:
+    return None
+  try:
+    b = math.radians(float(bearing))
+    fx, fy = math.sin(b), math.cos(b)            # his heading in (east, north)
+    lx, ly = -math.cos(b), math.sin(b)           # left of it
+    best = None
+    for bay in bay_list:
+      east, north = _offsets(lat, lon, bay["lat"], bay["lon"])
+      x, y = east * fx + north * fy, east * lx + north * ly
+      d = math.hypot(east, north)
+      if d > show_m or x <= 0.5 or (best is not None and d >= best[0]):
+        continue
+      if bay["axis"] is not None:
+        da = (float(bay["axis"]) - float(bearing) + 180.0) % 360.0 - 180.0
+        if abs(da) > align_deg:
+          continue
+        a = math.radians(da)
+        ax, ay = math.cos(a), -math.sin(a)       # the bay's forward in his frame
+        ux, uy = -ay, ax                         # its left
+      else:
+        ax, ay = fx, fy                          # no axis: a bar across his own heading
+        ux, uy = lx, ly
+      best = (d, bay, (x, y), (ax, ay), (ux, uy))
+  except (TypeError, ValueError, KeyError):
+    return None
+  if best is None:
+    return None
+  d, bay, (x, y), (ax, ay), (ux, uy) = best
+  half = half if bay["axis"] is not None else 1.2
+
+  def at(f, s):
+    return (x + f * ax + s * ux, y + f * ay + s * uy, 0.0)
+
+  # the sides are sampled on the way back, so the part that is still on the frame draws even when
+  # the near end runs under the bumper and out of view
+  steps = [0.0, -depth / 3.0, -2.0 * depth / 3.0, -depth]
+  stop = project_points([at(0.0, half), at(0.0, -half)], conf, view, lift_z=lift)
+  sides = [project_points([at(f, half) for f in steps], conf, view, lift_z=lift),
+           project_points([at(f, -half) for f in steps], conf, view, lift_z=lift)]
+  if all(p is None for p in stop) and all(p is None for side in sides for p in side):
+    return None
+  return {"id": bay["id"], "dist_m": round(d, 1), "stop": stop, "sides": sides}
+
