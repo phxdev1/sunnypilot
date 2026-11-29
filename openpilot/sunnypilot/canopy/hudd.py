@@ -77,6 +77,7 @@ from openpilot.sunnypilot.canopy import bus as canopy_bus
 from openpilot.sunnypilot.canopy import cars as cars_map
 from openpilot.sunnypilot.canopy import green_wave
 from openpilot.sunnypilot.canopy import heads as canopy_heads
+from openpilot.sunnypilot.canopy import keepalive
 from openpilot.sunnypilot.canopy import leadkind
 from openpilot.sunnypilot.canopy import lookahead_local
 from openpilot.sunnypilot.canopy import signal_read
@@ -225,6 +226,7 @@ _clients_hud: list[queue.Queue] = []
 _clients_ev: list[queue.Queue] = []
 _lock = threading.Lock()
 _last = {"frame": None, "t": 0.0}
+_pump = {"err": None, "n": 0}
 _lead = {"state": False, "since": None}
 _banner = {"mtime": None, "last": None}
 _garage = {"mtime": None}
@@ -408,7 +410,7 @@ def build_frame(sm) -> dict:
     g = None
   try:
     lk = lead_kind()
-    rpy = list(sm["liveCalibration"].rpyCalib) or [0.0, 0.0, 0.0]
+    rpy = list(sm["extrinsicsCalibration"].rpyCalib) or [0.0, 0.0, 0.0]
     lk.observe(lead, rpy, (g.latitude, g.longitude) if g is not None else None)
   except Exception:
     lk = None  # display only
@@ -633,9 +635,17 @@ def lookahead_loop(sleep=time.sleep, sm=None, la=None, onroad=None):
     sleep(LA_EVERY_S)
 
 
-def pump():
+def pump(sleep=time.sleep):
+  """Builds its own SubMaster and turns frames into the hud, signal and cars events. Display only: an exception, a renamed service included, is kept
+  in _pump["err"] (shown by /health as pump_err) and the loop retries with a fresh subscription after a short sleep, so the stream cannot end for
+  the drive the way a dead daemon thread did when liveCalibration became extrinsicsCalibration (keepalive.keep_alive)."""
+  keepalive.keep_alive(_pump_frames, sleep, _pump)
+
+
+def _pump_frames():
   sm = messaging.SubMaster(["modelV2", "carState", "selfdriveState", "radarState", "carControl",
-                              "liveCalibration", _GPS])
+                              "extrinsicsCalibration", _GPS])
+  _pump["err"] = None
   prev = None
   next_t = 0.0
   next_banner = 0.0
@@ -667,6 +677,7 @@ def pump():
     if cur is None:
       continue
     _last["frame"], _last["t"] = cur, now
+    _pump["n"] += 1
     try:
       publish_signal(cur.get("signal"), now)  # the read goes to Forge whether or not anyone is watching locally
     except Exception:
@@ -814,6 +825,7 @@ class H(BaseHTTPRequestHandler):
     if path == "/health":
       body = json.dumps({"ok": True, "hud_clients": len(_clients_hud), "event_clients": len(_clients_ev),
                          "frame_age_s": _r(time.monotonic() - _last["t"], 1) if _last["frame"] else None,
+                         "pump_n": _pump["n"], "pump_err": _pump["err"],
                          "lookahead_n": _la["n"],
                          "off": os.path.exists(OFF_FLAG)}).encode()
       self.send_response(200)

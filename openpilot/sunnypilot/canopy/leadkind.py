@@ -143,7 +143,7 @@ class LeadKind:
     return ("v", time.monotonic())
 
   def observe(self, lead, rpy, gps):
-    """lead: radarState.leadOne; rpy: liveCalibration.rpyCalib; gps: (lat, lon) or None."""
+    """lead: radarState.leadOne; rpy: extrinsicsCalibration.rpyCalib; gps: (lat, lon) or None."""
     if os.path.exists(OFF_FLAG):
       return
     if not lead.present:
