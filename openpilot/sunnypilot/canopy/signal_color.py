@@ -68,7 +68,7 @@ def write(state, conf, m=None, lat=None, lon=None, path=None, publish=True):
     pass
   if publish:
     try:
-      from openpilot.sunnypilot.canopy import canopy_bus
+      from openpilot.sunnypilot.canopy import bus as canopy_bus
       canopy_bus.bus().publish("signal_color", ev, key="ahead")
     except Exception:
       pass  # the bus is telemetry; nothing on the car depends on it

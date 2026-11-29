@@ -331,37 +331,42 @@ def start_light_probe():
   This is the producer signal_color.py never had: without it the colour read is a module nobody feeds,
   which is why the map can only show a predicted light. Display only, and nothing acts on it: red_light
   keeps its green suppression off until the read earns it. /data/canopy/light_probe_off turns it off.
+  A step that throws stays in _LIGHT["err"] (/health light_err) and is retried through keepalive.keep_alive,
+  so a missing camera or a renamed service cannot end the colour read for the drive the way it did on Nov 26.
   """
   if _LIGHT["on"] or os.path.exists("/data/canopy/light_probe_off"):
     return
   _LIGHT["on"] = True
+  threading.Thread(target=light_probe_loop, daemon=True, name="canopy-light-probe").start()
 
-  def run():
-    try:
-      from openpilot.cereal import messaging
-      from openpilot.sunnypilot.canopy import light_probe
 
-      vipc = messaging.VisionIpcClient("cameraWideRoad", messaging.VisionIpcConfig.DEFAULT)
-      buf = messaging.VisionBuf()
-      probe = light_probe.Probe()
-      while True:
-        if not vipc.recv(buf=buf):
-          time.sleep(0.05)
-          continue
-        img = light_probe._bgr(buf)
-        if img is None:
-          continue
-        cur = _last.get("frame") or {}
-        ev = probe.feed(img, cur.get("signal"))
-        if ev is not None:
-          _LIGHT["reads"] = probe.reads
-          _LIGHT["state"] = ev["state"]
-          _LIGHT["lamp"] = ev["m"]
-    except Exception as e:  # a display read must never take the stream down
-      _LIGHT["err"] = type(e).__name__
-      _LIGHT["on"] = False
+def light_probe_loop():
+  """The colour read's thread body: the frame pass, retried through keep_alive with the error kept for /health."""
+  keepalive.keep_alive(_light_probe_frames, state=_LIGHT)
 
-  threading.Thread(target=run, daemon=True, name="canopy-light-probe").start()
+
+def _light_probe_frames():
+  """The lamp read, built fresh on each retry: vision client, probe and its vote state included."""
+  from openpilot.cereal import messaging
+  from openpilot.sunnypilot.canopy import light_probe
+
+  vipc = messaging.VisionIpcClient("cameraWideRoad", messaging.VisionIpcConfig.DEFAULT)
+  buf = messaging.VisionBuf()
+  probe = light_probe.Probe()
+  _LIGHT["err"] = None
+  while True:
+    if not vipc.recv(buf=buf):
+      time.sleep(0.05)
+      continue
+    img = light_probe._bgr(buf)
+    if img is None:
+      continue
+    cur = _last.get("frame") or {}
+    ev = probe.feed(img, cur.get("signal"))
+    if ev is not None:
+      _LIGHT["reads"] = probe.reads
+      _LIGHT["state"] = ev["state"]
+      _LIGHT["lamp"] = ev["m"]
 
 
 def cue_sound(slot: str) -> str:
@@ -1290,6 +1295,7 @@ class H(BaseHTTPRequestHandler):
                          "frame_age_s": _r(time.monotonic() - _last["t"], 1) if _last["frame"] else None,
                          "pump_n": _pump["n"], "pump_err": _pump["err"],
                          "lookahead_n": _la["n"],
+                         "light_on": _LIGHT["on"], "light_reads": _LIGHT["reads"], "light_err": _LIGHT["err"],
                          "off": os.path.exists(OFF_FLAG)}).encode()
       self.send_response(200)
       self.send_header("Content-Type", "application/json")

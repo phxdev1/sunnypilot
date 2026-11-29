@@ -114,6 +114,13 @@ def test_health_shows_the_pump_error():
   assert "keepalive.keep_alive(_pump_frames" in text, "pump no longer retries through keep_alive"
 
 
+def test_health_shows_the_light_probe_error():
+  """The colour read is a second display thread with the same hazard: it must retry and say why it stopped."""
+  text = (CANOPY / "hudd.py").read_text()
+  assert '"light_err": _LIGHT["err"]' in text, "/health no longer reports the colour read's last error"
+  assert "keepalive.keep_alive(_light_probe_frames" in text, "the colour read no longer retries through keep_alive"
+
+
 def test_keep_alive_keeps_the_error_and_retries():
   class Stop(Exception):
     pass
