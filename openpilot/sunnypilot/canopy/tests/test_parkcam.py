@@ -111,6 +111,39 @@ class Source:
     return np.zeros((self.h, self.w, 3), dtype=np.uint8)
 
 
+def nv12(w, h, luma=235, u=128, v=128):
+  """An NV12 buffer the shape a comma VisionBuf presents: a luma plane, then one U/V plane."""
+  raw = np.zeros(w * h + w * (h // 2), dtype=np.uint8)
+  raw[:w * h] = luma
+  uv = raw[w * h:].reshape(h // 2, w // 2, 2)
+  uv[..., 0] = u
+  uv[..., 1] = v
+  return types.SimpleNamespace(width=w, height=h, stride=w, buf=raw.data)
+
+
+def test_nv12_becomes_the_colour_it_encodes():
+  """BT.601 limited range, the same numbers leadkind reads a plate with: white is white, black is black."""
+  assert parkcam.rgb(nv12(8, 4, luma=235)).mean() > 250   # 235 is full white in limited range
+  assert parkcam.rgb(nv12(8, 4, luma=16)).mean() < 5      # 16 is black
+  mid = parkcam.rgb(nv12(8, 4, luma=128))
+  assert 125 < mid.mean() < 135
+  red = parkcam.rgb(nv12(8, 4, luma=130, u=90, v=240))    # a strong red chroma raises R and drops B
+  assert red[..., 0].mean() > red[..., 2].mean() + 40
+
+
+def test_the_frame_is_decimated_on_the_way_out_so_the_car_keeps_its_cpu():
+  full = parkcam.rgb(nv12(1928, 1208))
+  small = parkcam.rgb(nv12(1928, 1208), target_w=640)
+  assert full.shape[:2] == (1208, 1928)
+  assert small.shape[1] in (642, 643)   # every third luma sample: about the 640 px that is sent
+  assert small.shape[0] < full.shape[0] / 2
+
+
+def test_a_buffer_that_is_not_nv12_is_none_rather_than_a_crash():
+  bad = types.SimpleNamespace(width=8, height=4, stride=8, buf=b"\x00" * 4)
+  assert parkcam.rgb(bad) is None
+
+
 def test_encode_downscales_and_makes_a_jpeg():
   img = np.zeros((720, 1280, 3), dtype=np.uint8)
   data, w, h = parkcam.encode(img, width=640, quality=70)

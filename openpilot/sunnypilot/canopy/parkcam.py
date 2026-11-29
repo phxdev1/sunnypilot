@@ -17,14 +17,15 @@ Two pieces, both display only, neither in the driving loop:
            rot_from_euler(rpyCalib) on the model points), so the lines land where openpilot's do.
            Nothing here touches control: it is the same plan the screen already shows.
 """
+import io
 import json
 import math
 import os
 import threading
 import time
 
-import cv2
 import numpy as np
+from PIL import Image
 
 CAM_CHANNEL = "cameraRoad"
 CAM_FPS = 5.0          # parking is slow, and the head unit is on the car's LTE
@@ -47,16 +48,33 @@ _GRAB_LOCK = threading.Lock()
 _BAYS = {"mtime": None, "list": []}
 
 
-def bgr(buf):
-  """A vision buffer to BGR. The comma's camera buffers are NV12; anything else is left alone."""
+def rgb(buf, target_w=None):
+  """A comma camera buffer as RGB, or None.
+
+  The road camera is NV12: one full-resolution luma plane, then a single interleaved U/V plane at
+  half resolution (BT.601 limited range, the numbers canopy/leadkind.py reads a plate with, so the
+  two agree on colour). With target_w the frame is decimated on the way out, because the picture
+  goes to the head unit 640 px wide and the colour maths on a full 1928 x 1208 frame is about
+  130 ms of a CPU the car needs for driving. Display only, so a coarser sample costs nothing.
+  """
   try:
     w, h, stride = int(buf.width), int(buf.height), int(buf.stride)
     raw = np.frombuffer(buf.buf, dtype=np.uint8)
-    if raw.size < stride * h + stride * (h // 2):
+    uv_off = stride * h
+    if raw.size < uv_off + stride * (h // 2):
       return None
-    y = raw[:stride * h].reshape(h, stride)[:, :w]
-    uv = raw[stride * h:stride * h + stride * (h // 2)].reshape(h // 2, stride)[:, :w]
-    return cv2.cvtColor(np.vstack([y, uv]), cv2.COLOR_YUV2BGR_NV12)
+    k = 1 if not target_w else max(1, int(w // int(target_w)))
+    yp = raw[:uv_off].reshape(h, stride)[::k, :w][:, ::k].astype(np.float32)
+    pairs = raw[uv_off:uv_off + stride * (h // 2)].reshape(h // 2, stride)[:, :(w // 2) * 2]
+    uvp = pairs.reshape(h // 2, w // 2, 2)[::k, ::k]
+    u = np.repeat(np.repeat(uvp[..., 0], 2, axis=0), 2, axis=1)
+    v = np.repeat(np.repeat(uvp[..., 1], 2, axis=0), 2, axis=1)
+    hh, ww = min(yp.shape[0], u.shape[0]), min(yp.shape[1], u.shape[1])
+    u = u[:hh, :ww].astype(np.float32) - 128.0
+    v = v[:hh, :ww].astype(np.float32) - 128.0
+    yy = (yp[:hh, :ww] - 16.0) * 1.164
+    out = np.stack([yy + 1.596 * v, yy - 0.392 * u - 0.813 * v, yy + 2.017 * u], -1)
+    return np.clip(out, 0, 255).astype(np.uint8)
   except Exception:
     return None
 
@@ -65,22 +83,25 @@ def encode(img, width=CAM_WIDTH, quality=CAM_QUALITY):
   """One frame as (jpeg bytes, w, h), long side down to width. None on a frame it cannot encode."""
   if img is None or getattr(img, "size", 0) == 0:
     return None
-  h, w = img.shape[:2]
-  if w > width:
-    img = cv2.resize(img, (width, max(1, int(round(h * width / float(w))))), interpolation=cv2.INTER_AREA)
-  ok, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)])
-  if not ok:
+  try:
+    im = Image.fromarray(img)
+    if im.width > width:
+      im = im.resize((width, max(1, int(round(im.height * width / float(im.width))))))
+    out = io.BytesIO()
+    im.save(out, "JPEG", quality=int(quality))
+    return out.getvalue(), int(im.width), int(im.height)
+  except Exception:
     return None
-  return buf.tobytes(), int(img.shape[1]), int(img.shape[0])
 
 
 class VisionSource:
-  """The road camera as frames. recv_frame() is the whole interface."""
+  """The road camera as frames, decimated toward the size they are sent at. recv_frame() is the whole interface."""
 
-  def __init__(self, channel=CAM_CHANNEL):
+  def __init__(self, channel=CAM_CHANNEL, target_w=CAM_WIDTH):
     from openpilot.cereal import messaging
     self._c = messaging.VisionIpcClient(channel, messaging.VisionIpcConfig.DEFAULT)
     self._buf = messaging.VisionBuf()
+    self.target_w = target_w
 
   def recv_frame(self):
     try:
@@ -88,7 +109,7 @@ class VisionSource:
         return None
     except Exception:
       return None
-    return bgr(self._buf)
+    return rgb(self._buf, self.target_w)
 
 
 class Grabber:
