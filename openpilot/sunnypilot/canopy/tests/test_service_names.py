@@ -17,6 +17,9 @@ SERVICES = OPENPILOT / "cereal" / "services.py"
 
 CLIENTS = ("SubMaster", "PubMaster", "sub_sock", "pub_sock")
 
+# the canopy modules that build a client at all: checked so a new one cannot slip past requested_names unnoticed
+SUBSCRIBERS = ("hudd.py", "light_probe.py")
+
 
 def service_names() -> set[str]:
   """The keys of cereal/services.py's _services dict, read from the AST: no capnp, no import of the cereal package."""
@@ -73,10 +76,36 @@ def test_every_canopy_service_name_exists():
     "%s:%d %s" % (m, line, name) for m, line, name in missing)
 
 
-def test_pump_asks_for_the_calibration_that_exists():
-  names = [(m, line, name) for m, line, name in requested_names(CANOPY / "hudd.py") if name in ("liveCalibration", "extrinsicsCalibration")]
-  assert names, "hudd no longer subscribes to a calibration service: check build_frame's rpyCalib"
-  assert all(name == "extrinsicsCalibration" for _, _, name in names)
+def test_client_modules_are_all_inspected():
+  """The check above only sees modules whose call holds a literal list of names. Assert the set of modules that build a client is the set we expect, and
+  that each of them yielded names, so a new module (or one that switches to a module constant argument) fails here instead of going unchecked."""
+  built = set()
+  for path in sorted(CANOPY.glob("*.py")):
+    if requested_names(path) or _calls_a_client(path):
+      built.add(path.name)
+  assert built == set(SUBSCRIBERS), "canopy modules that build a SubMaster/PubMaster changed: %s. Add the new one to SUBSCRIBERS so its service names " \
+                                   "are checked against cereal." % sorted(built)
+  for name in SUBSCRIBERS:
+    assert requested_names(CANOPY / name), "%s: no service name literal read out of it, so the check is blind there" % name
+
+
+def _calls_a_client(path: Path) -> bool:
+  """True if the module calls any of CLIENTS, even with an argument requested_names cannot read (a name, a dict, no arg)."""
+  for node in ast.walk(ast.parse(path.read_text())):
+    if isinstance(node, ast.Call):
+      fn = node.func
+      called = fn.attr if isinstance(fn, ast.Attribute) else fn.id if isinstance(fn, ast.Name) else None
+      if called in CLIENTS:
+        return True
+  return False
+
+
+@pytest.mark.parametrize("mod", SUBSCRIBERS)
+def test_calibration_subscriptions_use_the_renamed_service(mod):
+  """liveCalibration became extrinsicsCalibration in cereal: every canopy subscriber must ask for the name that exists."""
+  names = [(m, line, name) for m, line, name in requested_names(CANOPY / mod) if name in ("liveCalibration", "extrinsicsCalibration")]
+  assert names, "%s no longer subscribes to a calibration service: check the SubMaster it builds" % mod
+  assert all(name == "extrinsicsCalibration" for _, _, name in names), "%s still asks for liveCalibration" % mod
 
 
 def test_health_shows_the_pump_error():

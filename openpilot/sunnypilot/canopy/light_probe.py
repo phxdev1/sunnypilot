@@ -163,14 +163,14 @@ def main(argv=None):  # pragma: no cover - runs on the car
 
     from openpilot.sunnypilot.canopy import signal_read
 
-    sm = messaging.SubMaster(["roadCameraState", "modelV2", "carState", "gpsLocationExternal", "liveCalibration"])
+    sm = messaging.SubMaster(["wideRoadCameraState", "modelV2", "carState", "gpsLocationExternal", "extrinsicsCalibration"])
     probe = Probe()
     reader = signal_read.signal_reader()
     vipc = messaging.VisionIpcClient(a.channel, messaging.VisionIpcConfig.DEFAULT)
     buf = messaging.VisionBuf()
     while True:
         sm.update(100)
-        if not sm.updated["roadCameraState"]:
+        if not sm.updated["wideRoadCameraState"]:
             continue
         if not vipc.recv(buf=buf):
             continue
