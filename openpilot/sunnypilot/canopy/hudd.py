@@ -752,6 +752,12 @@ def _pump_frames():
         publish_lossy(_clients_ev, json.dumps(pv, separators=(",", ":")))
     except Exception:
       pass  # masks are a display extra: a bad frame must never stop the stream
+    try:
+      rv = road_view(sm, now)
+      if rv is not None:
+        publish_lossy(_clients_ev, json.dumps(rv, separators=(",", ":")))
+    except Exception:
+      pass  # the road view is a display extra too
     prev = cur
 
 
@@ -827,6 +833,50 @@ def parking_view(sm, now) -> dict | None:
 
 
 _view = {"t": 0.0}
+_rv = {"t": 0.0}
+ROADVIEW_S = 0.2   # road-view masks with the camera: 5 a second while a drive client is connected
+
+
+def road_view(sm, now) -> dict | None:
+  """The model's path, lanes, edges and the cars it sees, in the road camera's image, or None.
+
+  Normalized image coordinates (0..1, y down, a null breaks a line), the same plan the comma's own
+  screen draws, projected with the camera's intrinsics and the live calibration. It is published at
+  the camera rate while a drive client is connected; the head unit draws it over GET /camera. Display
+  only, and it carries no coordinate of the car.
+  """
+  if not any(getattr(q, "drive", False) for q in _clients_ev):
+    return None
+  if now - _rv["t"] < ROADVIEW_S:
+    return None
+  calib = sm["extrinsicsCalibration"]
+  if str(calib.calStatus) != "calibrated":
+    return None
+  _rv["t"] = now
+  conf = parkcam.camera_conf(sm["deviceState"].deviceType, sm["narrowRoadCameraState"].sensor)
+  view = parkcam.projector(calib.rpyCalib)
+  path_z = float(calib.height[0]) if len(calib.height) else 1.2
+  m = parkcam.mask_lines(sm["modelV2"], conf, view, path_z=path_z)
+  if m is None:
+    return None
+  m["path"] = _flat(m["path"])
+  m["lanes"] = [_flat(ln) for ln in m["lanes"]]
+  m["edges"] = [_flat(e) for e in m["edges"]]
+  try:
+    m["objects"] = parkcam.lead_boxes(sm["modelV2"].leadsV3, conf, view, lift=path_z)
+  except Exception:
+    m["objects"] = []
+  try:
+    m["engaged"] = bool(sm["selfdriveState"].enabled)
+  except Exception:
+    m["engaged"] = False
+  try:
+    m["mph"] = round(float(sm["carState"].vEgo) * 2.23694, 1)
+  except Exception:
+    m["mph"] = None
+  m["type"] = "road_view"
+  m["t"] = round(time.time(), 2)
+  return m
 _bay_brg = {"deg": None, "t": 0.0}
 BAY_BEARING_MPH = 1.5   # under this the GPS bearing is noise: it is the heading of a creeping car
 BAY_BEARING_HOLD_S = 60.0

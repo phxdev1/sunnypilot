@@ -21,6 +21,7 @@ def model(xs=(1, 5, 10, 20, 30), ys=(0, 0, 0, 0, 0), zs=(0, 0, 0, 0, 0)):
     laneLines=[line(xs, [y + 1.8] * len(xs), zs) for y in (-5.4, -1.8, 1.8, 5.4)],
     roadEdges=[line(xs, [y + 6.0] * len(xs), zs) for y in (-6.0, 6.0)],
     laneLineProbs=[0.91, 0.88, 0.42, 0.31],
+    leadsV3=[types.SimpleNamespace(x=[12.0] * 5, y=[0.0] * 5, prob=0.9)],
   )
 
 
@@ -298,6 +299,8 @@ class FakeSM:
       "deviceState": types.SimpleNamespace(deviceType="tici"),
       "narrowRoadCameraState": types.SimpleNamespace(sensor="ar0231"),
       "modelV2": model(),
+      "selfdriveState": types.SimpleNamespace(enabled=True),
+      "carState": types.SimpleNamespace(vEgo=20.1168),   # 45 mph
     }
 
   def __getitem__(self, k):
@@ -716,3 +719,26 @@ def test_the_bays_file_is_read_and_reread_when_it_changes(tmp_path, monkeypatch)
   assert parkcam.bays(str(p)) == []                        # a rewritten file is read again
   p.write_text("{not json")
   assert parkcam.bays(str(p)) == []
+
+
+# ---- the road view: the same projection, for driving, on demand --------------------------------
+
+def test_road_view_projects_the_plan_for_a_drive_client(monkeypatch):
+  """Path, lanes, edges and the cars in normalized image coordinates, only while a drive client asks."""
+  import queue
+  hudd = _load_hudd(monkeypatch)
+  q = queue.Queue()
+  q.drive = True
+  monkeypatch.setattr(hudd, "_clients_ev", [q])
+  hudd._rv["t"] = 0.0
+  v = hudd.road_view(FakeSM(), 10.0)
+  assert v is not None and v["type"] == "road_view"
+  assert v["w"] == 1928 and v["h"] == 1208
+  assert v["engaged"] is True and v["mph"] == 45.0
+  assert len(v["path"]) > 0 and len(v["lanes"]) == 4 and len(v["edges"]) == 2
+  assert isinstance(v["objects"], list) and len(v["objects"]) == 1   # the one lead in the fake model
+  assert "lat" not in v and "lon" not in v
+  assert hudd.road_view(FakeSM(), 10.05) is None     # thinned to the camera rate
+  hudd._rv["t"] = 0.0
+  q.drive = False
+  assert hudd.road_view(FakeSM(), 20.0) is None      # no drive client: no cost
