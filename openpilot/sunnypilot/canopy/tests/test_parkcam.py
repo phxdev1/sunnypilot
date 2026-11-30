@@ -212,40 +212,50 @@ def test_the_grabber_keeps_the_newest_frame_and_stops_when_unwatched():
   g._run()   # one loop, in this thread: the fake sleep moves the clock so idle ends it
   assert g.frames >= 3
   assert g.err is None
-  data, w, h = g._jpeg, g._size[0], g._size[1]
-  assert data[:2] == b"\xff\xd8" and (w, h) == (640, 360)
+  fr = g.hub.latest()
+  assert fr is not None and fr.jpeg[:2] == b"\xff\xd8" and (fr.w, fr.h) == (640, 360)
   assert sleeps and max(sleeps) <= 0.2   # it never spins: one frame per 1/fps
   assert clock.t >= 1.0                  # it stopped on its own rather than running forever
+
+
+def test_hub_publishes_without_waiting_and_readers_pull_the_newest():
+  """The producer never blocks on a reader: publish swaps the frame and wakes waiters, nothing more."""
+  hub = parkcam.FrameHub()
+  jpeg, w, h = parkcam.encode(np.zeros((40, 64, 3), dtype=np.uint8))
+  assert hub.latest() is None
+  assert hub.publish(jpeg, w, h) == 1
+  first = hub.latest()
+  assert (first.seq, first.jpeg, first.w, first.h) == (1, jpeg, w, h)
+  assert hub.next(1, timeout=0.0) is None          # nothing newer, and a zero timeout does not wait
+  assert hub.publish(b"\xff\xd8more", 64, 40) == 2
+  nxt = hub.next(1, timeout=0.1)
+  assert nxt is not None and nxt.seq == 2           # a lagging reader jumps to the newest
+  assert hub.next(0, timeout=0.0).seq == 2
 
 
 def test_once_hands_over_the_newest_frame_and_touches_the_grabber():
   """The still picture GET /frame serves: one frame, no stream, and it keeps the grabber awake."""
   clock = Clock()
 
-  def sleep(s):
-    clock.t += s
-
-  g = parkcam.Grabber(clock=clock, sleep=sleep, source_factory=lambda: Source(1))
+  g = parkcam.Grabber(clock=clock, sleep=lambda s: None, source_factory=lambda: Source(1))
   g.start = lambda: True                    # the loop itself is tested above; only the wait is here
-  assert g.once(timeout=1.0) is None        # nothing has been encoded yet: the wait runs out
-  assert clock.t >= 1.0                     # it waited rather than returning a made-up frame
+  assert g.once(timeout=0.05) is None       # nothing has been encoded yet: the wait runs out
   jpeg, w0, h0 = parkcam.encode(np.zeros((40, 64, 3), dtype=np.uint8))
-  g._jpeg, g._size = jpeg, (w0, h0)
-  data, w, h = g.once(timeout=1.0)
+  g.hub.publish(jpeg, w0, h0)
+  data, w, h = g.once(timeout=0.5)
   assert data[:2] == b"\xff\xd8" and data[-2:] == b"\xff\xd9"
   assert (w, h) == (64, 40)
-  assert g._asked == clock.t                # a caller that takes one frame keeps the camera open
+  assert g.hub.idle_s() <= 0.001            # a caller that takes one frame keeps the camera open
 
 
 def test_the_still_frame_is_the_one_the_stream_just_sent():
-  """One grabber, so a frame taken while a stream is open is that frame, not a second capture."""
+  """One hub, so a frame taken while a stream is open is that frame, not a second capture."""
   clock = Clock()
   g = parkcam.Grabber(clock=clock, sleep=lambda s: None, source_factory=lambda: Source(1))
   g.start = lambda: True
   jpeg, w, h = parkcam.encode(np.zeros((40, 64, 3), dtype=np.uint8))
-  g._jpeg, g._size = jpeg, (w, h)
-  got = g.once(timeout=0.5)
-  assert got == (jpeg, w, h)
+  g.hub.publish(jpeg, w, h)
+  assert g.once(timeout=0.5) == (jpeg, w, h)
 
 
 def test_a_source_that_will_not_open_gives_nothing_and_says_why():
@@ -262,8 +272,18 @@ def test_a_source_that_will_not_open_gives_nothing_and_says_why():
       break
     time.sleep(0.01)
   assert g.err == "OSError"
-  assert g._jpeg is None
+  assert g.hub.latest() is None
   assert g.frames == 0
+
+
+def test_grabbers_are_shared_per_config_and_separate_between_them():
+  parkcam._GRAB.clear()
+  a = parkcam.grabber()
+  assert parkcam.grabber() is a                     # the defaults share one camera loop
+  b = parkcam.grabber(width=320, fps=15.0)
+  assert b is not a and (b.width, b.fps) == (320, 15.0)
+  assert parkcam.grabber(width=320, fps=15.0) is b
+  parkcam._GRAB.clear()
 
 
 # ---- hudd's side: who gets the masks, and when ------------------------------------------------
@@ -458,19 +478,23 @@ def test_the_camera_stream_is_multipart_jpeg_and_stops_on_the_flag(monkeypatch, 
   monkeypatch.setattr(hudd, "PARKCAM_OFF", str(tmp_path / "parkcam_off"))
   jpeg = parkcam.encode(np.zeros((40, 64, 3), dtype=np.uint8))[0]
 
-  class G:
+  class Hub:
     n = 0
 
-    def frame(self):
+    def next(self, after, timeout):
       self.n += 1
       if self.n > 3:
         off.write_text("1")   # the stream must end when the flag goes down
         return None
-      return (bytes(bytearray(jpeg)), 64, 40)   # a new object each time, as a real frame is
+      return types.SimpleNamespace(seq=self.n, jpeg=bytes(bytearray(jpeg)), w=64, h=40)   # a new object each time, as a real frame is
 
-  monkeypatch.setattr(hudd.parkcam, "grabber", lambda: G())
+  class G:
+    hub = Hub()
+
+  monkeypatch.setattr(hudd.parkcam, "grabber", lambda *a: G())
 
   class Fake:
+    path = "/camera"
     wfile = io.BytesIO()
     close_connection = False
 
@@ -525,14 +549,20 @@ def test_frame_is_one_jpeg_with_the_streams_headers(monkeypatch, tmp_path):
   monkeypatch.setattr(hudd, "PARKCAM_OFF", str(tmp_path / "parkcam_off"))
   jpeg = parkcam.encode(np.zeros((40, 64, 3), dtype=np.uint8))[0]
 
-  class G:
+  class Hub:
     asked = None
 
-    def once(self, timeout=0.0):
-      G.asked = timeout
-      return (jpeg, 64, 40)
+    def latest(self):
+      return None
 
-  monkeypatch.setattr(hudd.parkcam, "grabber", lambda: G())
+    def next(self, after, timeout=0.0):
+      Hub.asked = timeout
+      return types.SimpleNamespace(seq=1, jpeg=jpeg, w=64, h=40)
+
+  class G:
+    hub = Hub()
+
+  monkeypatch.setattr(hudd.parkcam, "grabber", lambda *a: G())
 
   f = FakeGet()
   hudd.H._frame(f)
@@ -543,7 +573,16 @@ def test_frame_is_one_jpeg_with_the_streams_headers(monkeypatch, tmp_path):
   assert f.headers_out["Cache-Control"] == "no-store"
   assert f.wfile.getvalue() == jpeg          # the bytes themselves, no multipart framing
   assert b"--" not in f.wfile.getvalue()
-  assert G.asked == hudd.FRAME_WAIT_S        # one answer, and it waits for the camera rather than hangs
+  assert Hub.asked == hudd.FRAME_WAIT_S        # one answer, and it waits for the camera rather than hangs
+
+
+def test_camera_args_clamp_and_keep_the_defaults(monkeypatch):
+  hudd = _load_hudd(monkeypatch)
+  assert hudd.camera_args("") == (parkcam.CAM_CHANNEL, parkcam.CAM_WIDTH, parkcam.CAM_QUALITY, parkcam.CAM_FPS)
+  cam, w, q, fps = hudd.camera_args("w=4000&q=200&fps=90&cam=cameraWideRoad")
+  assert cam == "cameraWideRoad" and w == parkcam.MAX_W and q == 95 and fps == parkcam.MAX_FPS
+  assert hudd.camera_args("w=abc&q=&fps=")[1:3] == (parkcam.CAM_WIDTH, parkcam.CAM_QUALITY)   # junk keeps the defaults
+  assert hudd.camera_args("w=10&fps=0")[1] == 80 and hudd.camera_args("fps=0")[3] == 1.0       # and belows clamp up
 
 
 def test_frame_says_off_rather_than_waiting_under_the_flags(monkeypatch, tmp_path):
@@ -564,11 +603,17 @@ def test_frame_answers_no_frame_when_the_camera_has_given_none(monkeypatch, tmp_
   monkeypatch.setattr(hudd, "OFF_FLAG", str(tmp_path / "hud_off"))
   monkeypatch.setattr(hudd, "PARKCAM_OFF", str(tmp_path / "parkcam_off"))
 
-  class G:
-    def once(self, timeout=0.0):
+  class Hub:
+    def latest(self):
       return None
 
-  monkeypatch.setattr(hudd.parkcam, "grabber", lambda: G())
+    def next(self, after, timeout=0.0):
+      return None
+
+  class G:
+    hub = Hub()
+
+  monkeypatch.setattr(hudd.parkcam, "grabber", lambda *a: G())
   f = FakeGet()
   hudd.H._frame(f)
   assert f.status == 503 and f.json["error"] == "no frame" and f.wfile.getvalue() == b""

@@ -31,6 +31,8 @@ CAM_CHANNEL = "cameraRoad"
 CAM_FPS = 5.0          # parking is slow, and the head unit is on the car's LTE
 CAM_WIDTH = 640        # long side before encoding: about 25 KB a frame at quality 70
 CAM_QUALITY = 70
+MAX_W = 1920           # a caller may ask for the full frame, never more than it is
+MAX_FPS = 30.0
 IDLE_S = 20.0          # with no client for this long, the grabber stops and encodes nothing
 
 # The model's path points are dense near the car; the masks keep every other one past the first few.
@@ -112,17 +114,83 @@ class VisionSource:
     return rgb(self._buf, self.target_w)
 
 
+class Frame:
+  """One encoded frame and its number. Immutable: a reader may hold it while the camera moves on."""
+
+  __slots__ = ("seq", "jpeg", "w", "h", "t")
+
+  def __init__(self, seq, jpeg, w, h, t):
+    self.seq, self.jpeg, self.w, self.h, self.t = seq, jpeg, w, h, t
+
+
+class FrameHub:
+  """The subscription side of the camera: the newest Frame, and readers that pull it.
+
+  The producer publishes one immutable Frame and wakes the waiters. It never waits for a reader, so a
+  slow stream drops to the newest frame instead of holding up the camera or the encode loop. Readers
+  pull `latest()` (no wait) or `next(after)` (the caller waits on its own thread), and a reader that
+  falls behind jumps straight to the newest frame rather than replaying a backlog. The only shared
+  state is one reference and a sequence number swapped under a condition, never I/O or encode work.
+  """
+
+  def __init__(self, clock=time.monotonic):
+    self._cond = threading.Condition()
+    self._frame = None
+    self._seq = 0
+    self._clock = clock
+    self._asked = clock()
+
+  def touch(self):
+    """A reader looked this moment: keep the camera awake."""
+    with self._cond:
+      self._asked = self._clock()
+
+  def idle_s(self):
+    with self._cond:
+      return self._clock() - self._asked
+
+  def publish(self, jpeg, w, h):
+    """The camera's own thread: set the newest frame and wake readers. No I/O and no wait on them."""
+    with self._cond:
+      self._seq += 1
+      self._frame = Frame(self._seq, jpeg, w, h, self._clock())
+      self._cond.notify_all()
+    return self._seq
+
+  def latest(self):
+    """The newest frame, or None. Never waits."""
+    with self._cond:
+      self._asked = self._clock()
+      return self._frame
+
+  def next(self, after=0, timeout=0.0):
+    """The first frame newer than `after`, waiting up to timeout; None when none came.
+
+    Only this caller waits. A caller that falls behind is handed the newest frame, never a queue."""
+    end = time.monotonic() + max(0.0, timeout)
+    with self._cond:
+      self._asked = self._clock()
+      while self._frame is None or self._frame.seq <= after:
+        left = end - time.monotonic()
+        if left <= 0:
+          return None
+        self._cond.wait(left)
+      self._asked = self._clock()
+      return self._frame
+
+
 class Grabber:
-  """The newest road camera frame as JPEG. Starts on demand, stops itself, never raises to a reader."""
+  """The camera's own loop: encode the newest frame and publish it. Readers subscribe through `hub`.
+
+  Starts on demand, stops itself after IDLE_S with no reader, never raises to a reader."""
 
   def __init__(self, fps=CAM_FPS, width=CAM_WIDTH, quality=CAM_QUALITY, idle_s=IDLE_S,
-               source_factory=VisionSource, clock=time.monotonic, sleep=time.sleep):
+               channel=CAM_CHANNEL, source_factory=None, clock=time.monotonic, sleep=time.sleep):
     self.fps, self.width, self.quality, self.idle_s = fps, width, quality, idle_s
-    self._source_factory, self.clock, self.sleep = source_factory, clock, sleep
+    self._source_factory = source_factory or (lambda: VisionSource(channel, width))
+    self.clock, self.sleep = clock, sleep
+    self.hub = FrameHub(clock)
     self._lock = threading.Lock()
-    self._jpeg = None
-    self._size = None
-    self._asked = 0.0
     self._thread = None
     self.err = None
     self.frames = 0
@@ -137,29 +205,23 @@ class Grabber:
 
   def touched(self) -> None:
     """A client read (or asked for) a frame this moment: keep the grabber awake."""
-    self._asked = self.clock()
+    self.hub.touch()
 
   def frame(self):
     """(jpeg bytes, w, h) of the newest frame, or None. Starts the grabber on first use."""
-    self.touched()
+    self.hub.touch()
     self.start()
-    with self._lock:
-      return None if self._jpeg is None else (self._jpeg, self._size[0], self._size[1])
+    fr = self.hub.latest()
+    return None if fr is None else (fr.jpeg, fr.w, fr.h)
 
   def once(self, timeout=4.0):
     """One frame for a caller that is not streaming: starts the grabber if it is stopped and waits up
     to timeout for the newest (jpeg bytes, w, h), then None. This is the still picture hudd's GET
     /frame serves, and the call any other canopy code can make for a single look at the road."""
-    self.touched()
+    self.hub.touch()
     self.start()
-    end = self.clock() + timeout
-    while True:
-      with self._lock:
-        if self._jpeg is not None:
-          return self._jpeg, self._size[0], self._size[1]
-      if self.clock() >= end:
-        return None
-      self.sleep(0.02)
+    fr = self.hub.latest() or self.hub.next(0, timeout)
+    return None if fr is None else (fr.jpeg, fr.w, fr.h)
 
   def _run(self):
     try:
@@ -170,7 +232,7 @@ class Grabber:
         self._thread = None
       return
     try:
-      while self.clock() - self._asked <= self.idle_s:
+      while self.hub.idle_s() <= self.idle_s:
         img = source.recv_frame()
         if img is None:
           self.sleep(0.02)
@@ -178,8 +240,7 @@ class Grabber:
         out = encode(img, self.width, self.quality)
         if out is None:
           continue
-        with self._lock:
-          self._jpeg, self._size = out[0], (out[1], out[2])
+        self.hub.publish(out[0], out[1], out[2])
         self.frames += 1
         # one frame per 1/fps, however fast the camera runs
         self.sleep(max(0.0, 1.0 / max(0.5, self.fps) - 0.005))
@@ -188,12 +249,20 @@ class Grabber:
         self._thread = None
 
 
-def grabber() -> Grabber:
-  """The one grabber hudd shares between clients."""
+def grabber(cam=CAM_CHANNEL, width=CAM_WIDTH, quality=CAM_QUALITY, fps=CAM_FPS) -> Grabber:
+  """The one grabber per (camera, size, quality, rate) that hudd shares between clients.
+
+  Callers with the defaults share the parking stream; a caller asking for another size or rate gets
+  its own, so one consumer's settings never change another's. Each starts on demand and stops itself
+  after IDLE_S with no reader.
+  """
+  key = (str(cam), int(width), int(quality), round(float(fps), 1))
   with _GRAB_LOCK:
-    if "g" not in _GRAB:
-      _GRAB["g"] = Grabber()
-    return _GRAB["g"]
+    g = _GRAB.get(key)
+    if g is None:
+      g = Grabber(fps=fps, width=width, quality=quality, channel=cam)
+      _GRAB[key] = g
+    return g
 
 
 # ---- the masks --------------------------------------------------------------------------------

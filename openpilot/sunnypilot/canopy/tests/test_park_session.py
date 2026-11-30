@@ -123,10 +123,14 @@ class Grab:
 
   def __init__(self, jpeg):
     self.jpeg, self.n = jpeg, 0
+    self.hub = self
 
-  def frame(self):
+  def next(self, after=0, timeout=0.0):
     self.n += 1
-    return (bytes(bytearray(self.jpeg)), 64, 40)
+    return types.SimpleNamespace(seq=self.n, jpeg=bytes(bytearray(self.jpeg)), w=64, h=40)
+
+  def latest(self):
+    return None if not self.n else types.SimpleNamespace(seq=self.n, jpeg=self.jpeg, w=64, h=40)
 
 
 def _load_hudd(monkeypatch):
@@ -195,7 +199,7 @@ def ses(tmp_path, monkeypatch):
   monkeypatch.setattr(s.hudd, "PARKCAM_OFF", str(s.cam_off))
   s.jpeg = _jpeg()
   s.grab = Grab(s.jpeg)
-  monkeypatch.setattr(s.hudd.parkcam, "grabber", lambda: s.grab)
+  monkeypatch.setattr(s.hudd.parkcam, "grabber", lambda *a: s.grab)
   s._parkview_cache = getattr(s.hudd, "_view", None)
   return s
 
