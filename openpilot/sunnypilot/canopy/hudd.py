@@ -104,6 +104,7 @@ from openpilot.sunnypilot.canopy import parkcam
 from openpilot.sunnypilot.canopy import signal_read
 from openpilot.sunnypilot.canopy import sounds as canopy_sounds
 from openpilot.sunnypilot.canopy import params_file
+from openpilot.sunnypilot.canopy import turn_path
 
 PORT = int(os.environ.get("CANOPY_HUD_PORT", "8870"))
 OFF_FLAG = "/data/canopy/hud_off"
@@ -703,6 +704,10 @@ def _pump_frames():
     if cur is None:
       continue
     _last["frame"], _last["t"] = cur, now
+    try:
+      _shadow_turn_path(sm)
+    except Exception:
+      pass
     _pump["n"] += 1
     try:
       publish_signal(cur.get("signal"), now)  # the read goes to Forge whether or not anyone is watching locally
