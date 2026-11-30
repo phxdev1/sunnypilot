@@ -862,6 +862,9 @@ def road_view(sm, now) -> dict | None:
   m["path"] = _flat(m["path"])
   m["lanes"] = [_flat(ln) for ln in m["lanes"]]
   m["edges"] = [_flat(e) for e in m["edges"]]
+  m["path"] = [round(v, 3) if v is not None else None for v in m["path"]]   # 3 dp is under a pixel on a 1280 wide frame, and it is less to send
+  m["lanes"] = [[round(v, 3) if v is not None else None for v in ln] for ln in m["lanes"]]
+  m["edges"] = [[round(v, 3) if v is not None else None for v in e] for e in m["edges"]]
   try:
     m["objects"] = parkcam.lead_boxes(sm["modelV2"].leadsV3, conf, view, lift=path_z)
   except Exception:
