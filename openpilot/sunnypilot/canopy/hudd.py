@@ -232,12 +232,29 @@ def publish_signal(sig, now):
   if sig is None:
     if _sig["state"] not in (None, "none"):
       _sig["state"], _sig["t"] = "none", now
-      canopy_bus.bus().publish("signal", {"m": None, "state": "none", "conf": 0.0, "lat": None, "lon": None}, key="ahead")
+      none = {"m": None, "state": "none", "conf": 0.0, "lat": None, "lon": None}
+      canopy_bus.bus().publish("signal", none, key="ahead")
+      _signal_to_car(none)
     return
   if sig["state"] == _sig["state"] and now - _sig["t"] < SIGNAL_BUS_S:
     return
+  changed = sig["state"] != _sig["state"]
   _sig["state"], _sig["t"] = sig["state"], now
   canopy_bus.bus().publish("signal", sig, key="ahead")
+  if changed:
+    _signal_to_car(sig)
+
+
+def _signal_to_car(sig):
+  """Dec 2: the read straight to the head unit on /events as it changes, the moment the chime plays. Through Forge (bus, then
+  the map's 2 s poll, only near a light on a route) it showed seconds late or not at all."""
+  if not _clients_ev or os.path.exists(OFF_FLAG):
+    return
+  item = {"type": "signal", "t": round(time.time(), 2)}
+  for k in ("state", "conf", "lat", "lon", "m"):
+    v = sig.get(k) if isinstance(sig, dict) else None
+    item[k] = round(v, 6) if isinstance(v, float) else v
+  publish(_clients_ev, item)
 
 
 def publish_cars(sm, now):

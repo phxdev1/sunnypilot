@@ -829,3 +829,28 @@ def test_vision_source_reads_msgq_buffers():
 
 def test_stream_names():
   assert parkcam.stream_of("cameraRoad") == 0 and parkcam.stream_of("cameraDriver") == 1 and parkcam.stream_of("cameraWideRoad") == 2
+
+
+def test_signal_change_goes_to_the_car_at_once(monkeypatch):
+  import queue
+  hudd = _load_hudd(monkeypatch)
+  q = queue.Queue()
+  monkeypatch.setattr(hudd, "_clients_ev", [q])
+  monkeypatch.setattr(hudd, "OFF_FLAG", "/nonexistent/canopy-off")
+
+  class Bus:
+    def publish(self, *a, **k):
+      pass
+
+  monkeypatch.setattr(hudd.canopy_bus, "bus", lambda: Bus())
+  monkeypatch.setitem(hudd._sig, "state", None)
+  monkeypatch.setitem(hudd._sig, "t", 0.0)
+  hudd.publish_signal({"state": "red", "conf": 0.8, "lat": 33.4, "lon": -111.9, "m": 40.0}, 10.0)
+  got = q.get_nowait()
+  assert got["type"] == "signal" and got["state"] == "red" and got["lat"] == 33.4
+  hudd.publish_signal({"state": "red", "conf": 0.8, "lat": 33.4, "lon": -111.9, "m": 38.0}, 14.0)  # same light: bus refresh only
+  assert q.empty()
+  hudd.publish_signal({"state": "green", "conf": 0.9, "lat": 33.4, "lon": -111.9, "m": 30.0}, 14.5)
+  assert q.get_nowait()["state"] == "green"
+  hudd.publish_signal(None, 20.0)
+  assert q.get_nowait()["state"] == "none"
