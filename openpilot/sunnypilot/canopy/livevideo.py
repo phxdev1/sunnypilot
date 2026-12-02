@@ -24,6 +24,14 @@ BITRATE = 3_000_000          # Dec 2: with P-frames 3 Mbit/s is clean at 1344 x 
 MAGIC = b"CVF1"
 
 
+def wall_us(eof_ns, boot_now=None, wall_now=None):
+  """Dec 2: a frame's capture time as wall-clock microseconds (the pts on the wire), from the encoder's end-of-frame time
+  (nanoseconds since boot). The head unit subtracts it from its own clock to show how far behind the road it is."""
+  boot_now = time.clock_gettime(time.CLOCK_BOOTTIME) if boot_now is None else boot_now
+  wall_now = time.time() if wall_now is None else wall_now
+  return int((wall_now - (boot_now - eof_ns / 1e9)) * 1e6)
+
+
 class Frame:
   __slots__ = ("seq", "key", "pts_us", "data")
 
@@ -167,7 +175,7 @@ class LiveVideo:
           key = bool(int(ed.idx.flags) & KEYFRAME_FLAG)
           if key:
             self._keyframe_seen()
-          self.hub.publish(key, int(ed.idx.timestampEof) // 1000, bytes(ed.header) + bytes(ed.data))
+          self.hub.publish(key, wall_us(int(ed.idx.timestampEof)), bytes(ed.header) + bytes(ed.data))
           self.frames += 1
         except Exception as e:
           self.err = type(e).__name__

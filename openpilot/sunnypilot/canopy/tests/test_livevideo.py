@@ -168,3 +168,8 @@ def test_the_bitrate_is_set_while_we_stream_and_removed_after():
   clock["t"] = 5.0
   v._thread.join(2)
   assert "LivestreamEncoderBitrate" not in p.d and p.d["LivestreamRequestKeyframe"] is False
+
+
+def test_pts_is_the_capture_time_on_the_wall_clock():
+  # captured 0.25 s ago by the boot clock: the pts is now minus 0.25 s on the wall clock
+  assert lv.wall_us(int(99.75e9), boot_now=100.0, wall_now=1_700_000_000.0) == int((1_700_000_000.0 - 0.25) * 1e6)
