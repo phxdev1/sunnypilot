@@ -650,7 +650,12 @@ def publish_lossy(qs, item, keep_free=16):
 
 
 def onroad_now() -> bool:
-  return _params.get_bool("IsOnroad")
+  """openpilot has no IsOnroad param (it raised UnknownKeyName, so local Look Ahead never ran and /settings
+  failed); IsOffroad is the one manager keeps. hudd itself only runs onroad, so an unreadable param reads as onroad."""
+  try:
+    return not _params.get_bool("IsOffroad")
+  except Exception:
+    return True
 
 
 _car = {"gear": None, "t": 0.0}   # the gear as the pump last saw it, for the settings gate

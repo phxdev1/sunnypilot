@@ -106,3 +106,28 @@ def test_routes(monkeypatch, tmp_path):
   p.rfile = io.BytesIO(body)
   hudd.H.do_POST(p)
   assert p.status == 409 and seen == [({"param": "CameraOffset", "value": 5}, False)]
+
+
+def test_onroad_reads_isoffroad(monkeypatch):
+  hudd = _load_hudd(monkeypatch)
+  asked = []
+
+  class P:
+    def get_bool(self, k):
+      asked.append(k)
+      if k != "IsOffroad":
+        raise KeyError(k)
+      return True
+
+  monkeypatch.setattr(hudd, "_params", P())
+  assert hudd.onroad_now() is False and asked == ["IsOffroad"]
+  assert hudd.parked_now() is True
+
+  class Broken:
+    def get_bool(self, k):
+      raise RuntimeError("unknown key")
+
+  monkeypatch.setattr(hudd, "_params", Broken())
+  assert hudd.onroad_now() is True                 # hudd only runs onroad
+  hudd._car.update(gear=None, t=0.0)
+  assert hudd.parked_now() is False                # and then only a fresh Park opens the steering settings
