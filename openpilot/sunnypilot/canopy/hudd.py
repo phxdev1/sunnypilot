@@ -102,6 +102,7 @@ from openpilot.sunnypilot.canopy import leadkind
 from openpilot.sunnypilot.canopy import lookahead_local
 from openpilot.sunnypilot.canopy import parking as canopy_parking
 from openpilot.sunnypilot.canopy import parkcam
+from openpilot.sunnypilot.canopy import settings_api
 from openpilot.sunnypilot.canopy import signal_read
 from openpilot.sunnypilot.canopy import sounds as canopy_sounds
 from openpilot.sunnypilot.canopy import params_file
@@ -652,6 +653,18 @@ def onroad_now() -> bool:
   return _params.get_bool("IsOnroad")
 
 
+_car = {"gear": None, "t": 0.0}   # the gear as the pump last saw it, for the settings gate
+CAR_FRESH_S = 2.0
+
+
+def parked_now(now=None, onroad=None) -> bool:
+  """True when a steering setting may change: offroad, or onroad with a fresh gear reading of Park."""
+  if not (onroad_now() if onroad is None else onroad):
+    return True
+  now = time.monotonic() if now is None else now
+  return _car["gear"] == "park" and now - _car["t"] <= CAR_FRESH_S
+
+
 def lookahead_step(sm, la, onroad):
   """One second of the local Look Ahead, watch only: nothing in the planner reads it.
   Returns the view it wrote, or None when it skipped or something went wrong."""
@@ -713,6 +726,11 @@ def _pump_frames():
   next_banner = 0.0
   while True:
     sm.update(100)
+    if sm.updated["carState"]:
+      try:
+        _car["gear"], _car["t"] = str(sm["carState"].gearShifter), time.monotonic()
+      except Exception:
+        pass
     if time.monotonic() >= next_banner:
       next_banner = time.monotonic() + 0.5
       if _clients_ev and not os.path.exists(OFF_FLAG):
@@ -1016,6 +1034,20 @@ class H(BaseHTTPRequestHandler):
 
   def do_POST(self):
     path = self.path.split("?")[0]
+    if path == "/settings":
+      # the head unit's Comma switches (canopy/settings_api.py): steering settings only while parked
+      try:
+        n = int(self.headers.get("Content-Length") or 0)
+        if n > 1024:
+          return self._json(413, {"ok": False, "error": "too big"})
+        d = json.loads(self.rfile.read(n) or b"{}")
+      except (ValueError, OSError) as e:
+        return self._json(400, {"ok": False, "error": str(e)[:120]})
+      try:
+        code, reply = settings_api.apply(d, parked_now())
+      except Exception as e:
+        code, reply = 500, {"ok": False, "error": type(e).__name__}
+      return self._json(code, reply)
     if path == "/parking":
       # the head unit's Park button: the same one-shot request the comma's own chip writes
       try:
@@ -1090,6 +1122,13 @@ class H(BaseHTTPRequestHandler):
     path = self.path.split("?")[0]
     if path == "/banner":
       return self._json(200, {"banner": banner.current()})
+    if path == "/settings":
+      try:
+        snap = settings_api.snapshot()
+      except Exception as e:
+        return self._json(500, {"ok": False, "error": type(e).__name__})
+      snap["parked"] = parked_now()
+      return self._json(200, snap)
     if path == "/parking":
       return self._json(200, {"parking": parking_state()})
     if path == "/garage":
