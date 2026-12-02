@@ -157,7 +157,7 @@ def nv12(w, h, luma=235, u=128, v=128):
   uv = raw[w * h:].reshape(h // 2, w // 2, 2)
   uv[..., 0] = u
   uv[..., 1] = v
-  return types.SimpleNamespace(width=w, height=h, stride=w, buf=raw.data)
+  return types.SimpleNamespace(width=w, height=h, stride=w, uv_offset=w * h, data=raw.data)   # msgq VisionBuf shape
 
 
 def test_nv12_becomes_the_colour_it_encodes():
@@ -179,7 +179,7 @@ def test_the_frame_is_decimated_on_the_way_out_so_the_car_keeps_its_cpu():
 
 
 def test_a_buffer_that_is_not_nv12_is_none_rather_than_a_crash():
-  bad = types.SimpleNamespace(width=8, height=4, stride=8, buf=b"\x00" * 4)
+  bad = types.SimpleNamespace(width=8, height=4, stride=8, uv_offset=32, data=b"\x00" * 4)
   assert parkcam.rgb(bad) is None
 
 
@@ -802,3 +802,30 @@ def test_grabbers_do_not_pile_up(monkeypatch):
   for w in range(100, 100 + 20 * 10, 10):
     parkcam.grabber(parkcam.CAM_CHANNEL, w)
   assert len(parkcam._GRAB) <= parkcam.MAX_GRABBERS
+
+
+def test_vision_source_reads_msgq_buffers():
+  """VisionSource talks to msgq's client: connect, recv(timeout) returning a VisionBuf or None."""
+  class Client:
+    def __init__(self):
+      self.connected, self.calls = False, 0
+
+    def is_connected(self):
+      return self.connected
+
+    def connect(self, blocking):
+      self.connected = True
+      return True
+
+    def recv(self, timeout_ms):
+      self.calls += 1
+      return nv12(64, 40, luma=128) if self.calls > 1 else None
+
+  src = parkcam.VisionSource(client=Client(), target_w=64)
+  assert src.recv_frame() is None          # the first recv can miss
+  img = src.recv_frame()
+  assert img is not None and img.shape[1] == 64
+
+
+def test_stream_names():
+  assert parkcam.stream_of("cameraRoad") == 0 and parkcam.stream_of("cameraDriver") == 1 and parkcam.stream_of("cameraWideRoad") == 2

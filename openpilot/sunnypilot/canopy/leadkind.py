@@ -178,10 +178,10 @@ class LeadKind:
       return dict(self.info, plate=self.plate)
 
   def _frame(self):
-    from openpilot.cereal.visionipc import VisionStreamType
     from msgq.visionipc import VisionIpcClient
-    if self.vipc is None:
-      self.vipc = VisionIpcClient("camerad", VisionStreamType.VISION_STREAM_ROAD, True)
+    from openpilot.sunnypilot.canopy.parkcam import stream_of
+    if self.vipc is None:   # VISION_STREAM_ROAD is not in this openpilot's enum (NARROW_ROAD is): the lead reads never got a frame
+      self.vipc = VisionIpcClient("camerad", stream_of("cameraRoad"), True)
     c = self.vipc
     if not c.is_connected() and not c.connect(False):
       return None

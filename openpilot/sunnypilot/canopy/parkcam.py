@@ -62,8 +62,9 @@ def rgb(buf, target_w=None):
   """
   try:
     w, h, stride = int(buf.width), int(buf.height), int(buf.stride)
-    raw = np.frombuffer(buf.buf, dtype=np.uint8)
-    uv_off = stride * h
+    data = getattr(buf, "data", None)   # msgq's VisionBuf is .data (this read .buf, which it has never had)
+    raw = np.frombuffer(data if data is not None else buf.buf, dtype=np.uint8)
+    uv_off = int(getattr(buf, "uv_offset", 0) or stride * h)   # camerad aligns the chroma plane; trust its offset
     if raw.size < uv_off + stride * (h // 2):
       return None
     k = 1 if not target_w else max(1, int(w // int(target_w)))
@@ -97,22 +98,51 @@ def encode(img, width=CAM_WIDTH, quality=CAM_QUALITY):
     return None
 
 
+def stream_of(channel):
+  """The VisionIpc stream for a camera name. This openpilot's VisionStreamType says NARROW_ROAD and CABIN where
+  upstream says ROAD and DRIVER; the numbers are the same (road 0, driver 1, wide road 2)."""
+  try:
+    from openpilot.cereal.visionipc import VisionStreamType as T
+  except Exception:
+    T = None
+
+  def pick(*names, default):
+    for n in names:
+      v = getattr(T, n, None) if T is not None else None
+      if v is not None:
+        return v
+    return default
+
+  if channel == "cameraWideRoad":
+    return pick("VISION_STREAM_WIDE_ROAD", default=2)
+  if channel == "cameraDriver":
+    return pick("VISION_STREAM_DRIVER", "VISION_STREAM_CABIN", default=1)
+  return pick("VISION_STREAM_ROAD", "VISION_STREAM_NARROW_ROAD", default=0)
+
+
 class VisionSource:
   """The road camera as frames, decimated toward the size they are sent at. recv_frame() is the whole interface."""
 
-  def __init__(self, channel=CAM_CHANNEL, target_w=CAM_WIDTH):
-    from openpilot.cereal import messaging
-    self._c = messaging.VisionIpcClient(channel, messaging.VisionIpcConfig.DEFAULT)
-    self._buf = messaging.VisionBuf()
+  def __init__(self, channel=CAM_CHANNEL, target_w=CAM_WIDTH, client=None):
+    # The camera as msgq's VisionIpc serves it ("camerad" plus a stream), as canopy/leadkind.py reads it. This used
+    # openpilot.cereal.messaging.VisionIpcClient, which does not exist: every grabber died on its first frame, so no
+    # stream or still ever reached the head unit.
+    if client is None:
+      from msgq.visionipc import VisionIpcClient
+      client = VisionIpcClient("camerad", stream_of(channel), True)
+    self._c = client
     self.target_w = target_w
 
   def recv_frame(self):
     try:
-      if not self._c.recv(buf=self._buf):
+      if not self._c.is_connected() and not self._c.connect(False):
         return None
+      buf = self._c.recv(200)
     except Exception:
       return None
-    return rgb(self._buf, self.target_w)
+    if buf is None:
+      return None
+    return rgb(buf, self.target_w)
 
 
 class Frame:
