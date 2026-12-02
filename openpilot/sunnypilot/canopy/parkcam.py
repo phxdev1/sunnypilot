@@ -25,12 +25,12 @@ import threading
 import time
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageFilter
 
 CAM_CHANNEL = "cameraRoad"
 CAM_FPS = 12.0         # Dec 2: the live road view; the head unit reaches the comma over the phone's hotspot, and a frame costs about 10 ms (fast_jpeg)
 CAM_WIDTH = 640        # long side before encoding: about 25 KB a frame at quality 70
-CAM_QUALITY = 70
+CAM_QUALITY = 72       # Dec 2: with the cleanup a road frame is about 35 KB here, about 3 Mbit/s at 12 fps
 MAX_W = 1920           # a caller may ask for the full frame, never more than it is
 MAX_FPS = 30.0
 MAX_GRABBERS = 8       # distinct size/rate combinations kept; idle ones go first
@@ -126,7 +126,39 @@ _Y_LUT = [min(255, max(0, round((i - 16) * 255 / 219))) for i in range(256)]    
 _C_LUT = [min(255, max(0, round((i - 128) * 255 / 224 + 128))) for i in range(256)]
 
 
-def fast_jpeg(buf, width=CAM_WIDTH, quality=CAM_QUALITY):
+class Tone:
+  """Dec 2: the live view's levels, eased frame to frame so it does not pump. The road camera's picture comes out flat
+  and dim (a garage, a night street): the darkest and brightest 1 % of the luma are stretched to the full range, a
+  gentle lift brightens the shadows, and the chroma gets a little more saturation."""
+
+  def __init__(self, ease=0.15, sat=1.2):
+    self.lo, self.hi, self.ease, self.sat = 16.0, 235.0, ease, sat
+
+  def luts(self, y, uv=None):
+    s = y[::4, ::4]
+    lo, hi, med = (float(v) for v in np.percentile(s, (1, 99.5, 50)))
+    hi = max(hi, lo + 48.0)   # a nearly flat frame (a wall) is not stretched into noise
+    e = self.ease
+    self.lo += (lo - self.lo) * e
+    self.hi += (hi - self.hi) * e
+    span = max(1.0, self.hi - self.lo)
+    m = min(0.95, max(0.02, (med - self.lo) / span))
+    g = min(1.0, max(0.5, float(np.log(0.42) / np.log(m))))   # the middle grey toward 42 %: lifts a dim scene, leaves a bright one
+    self.g = getattr(self, "g", g) + (g - getattr(self, "g", g)) * e
+    yl = [int(min(255, max(0, 255.0 * (max(0.0, i - self.lo) / span) ** self.g))) for i in range(256)]
+    cu = cv = 128.0
+    if uv is not None:   # half a grey-world correction: takes most of a garage bulb's yellow out, keeps the scene's own colour
+      q = uv[::4, ::4]
+      cu, cv = float(q[..., 0].mean()), float(q[..., 1].mean())
+    self.cu = getattr(self, "cu", cu) + (cu - getattr(self, "cu", cu)) * e
+    self.cv = getattr(self, "cv", cv) + (cv - getattr(self, "cv", cv)) * e
+    du, dv = (self.cu - 128.0) * 0.5, (self.cv - 128.0) * 0.5
+    ul = [int(min(255, max(0, round((i - 128 - du) * 255 / 224 * self.sat + 128)))) for i in range(256)]
+    vl = [int(min(255, max(0, round((i - 128 - dv) * 255 / 224 * self.sat + 128)))) for i in range(256)]
+    return yl, ul, vl
+
+
+def fast_jpeg(buf, width=CAM_WIDTH, quality=CAM_QUALITY, tone=None):
   """Dec 2: an NV12 camera buffer straight to JPEG as (bytes, w, h), or None. JPEG is YCbCr itself, so the planes go to the
   encoder as they are (decimated by slicing, levels by a lookup in C) with no RGB maths in numpy: about 10 ms a frame
   against 60 for rgb() plus encode(), which held the live view near 3 fps."""
@@ -140,12 +172,21 @@ def fast_jpeg(buf, width=CAM_WIDTH, quality=CAM_QUALITY):
     k = max(1, w // int(width)) if width else 1
     if k > 1 and k % 2:
       k -= 1   # an even step keeps luma and chroma the same size (chroma is already half)
-    y = np.ascontiguousarray(raw[:stride * h].reshape(h, stride)[::k, :w:k])
+    yfull = raw[:stride * h].reshape(h, stride)[:, :w]
     kc = max(1, k // 2)
-    uv = raw[uv_off:uv_off + stride * (h // 2)].reshape(h // 2, stride)[:, :(w // 2) * 2].reshape(h // 2, w // 2, 2)[::kc, ::kc]
-    Y = Image.fromarray(y).point(_Y_LUT)
-    U = Image.fromarray(np.ascontiguousarray(uv[..., 0])).point(_C_LUT)
-    V = Image.fromarray(np.ascontiguousarray(uv[..., 1])).point(_C_LUT)
+    uv = raw[uv_off:uv_off + stride * (h // 2)].reshape(h // 2, stride)[:, :(w // 2) * 2].reshape(h // 2, w // 2, 2)
+    yl, ul, vl = tone.luts(yfull, uv) if tone is not None else (_Y_LUT, _C_LUT, _C_LUT)
+    Y = Image.fromarray(np.ascontiguousarray(yfull))
+    if k > 1:
+      Y = Y.reduce(k)   # a box average, not every k-th pixel: less noise and no shimmer
+    Y = Y.point(yl)
+    if tone is not None:
+      Y = Y.filter(ImageFilter.UnsharpMask(radius=1.2, percent=60, threshold=2))
+    U = Image.fromarray(np.ascontiguousarray(uv[..., 0]))
+    V = Image.fromarray(np.ascontiguousarray(uv[..., 1]))
+    if kc > 1:
+      U, V = U.reduce(kc), V.reduce(kc)
+    U, V = U.point(ul), V.point(vl)
     if U.size != Y.size:
       U, V = U.resize(Y.size), V.resize(Y.size)
     im = Image.merge("YCbCr", (Y, U, V))
@@ -190,7 +231,9 @@ class VisionSource:
       buf = self._c.recv(200)
     except Exception:
       return None
-    return None if buf is None else fast_jpeg(buf, width, quality)
+    if not hasattr(self, "_tone"):
+      self._tone = Tone()
+    return None if buf is None else fast_jpeg(buf, width, quality, self._tone)
 
 
 class Frame:
