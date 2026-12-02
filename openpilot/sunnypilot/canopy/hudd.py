@@ -103,6 +103,7 @@ from openpilot.sunnypilot.canopy import lookahead_local
 from openpilot.sunnypilot.canopy import parking as canopy_parking
 from openpilot.sunnypilot.canopy import parkcam
 from openpilot.sunnypilot.canopy import livevideo
+from openpilot.sunnypilot.canopy import locallink
 from openpilot.sunnypilot.canopy import settings_api
 from openpilot.sunnypilot.canopy import signal_read
 from openpilot.sunnypilot.canopy import sounds as canopy_sounds
@@ -161,6 +162,32 @@ _ASP = custom.SelfdriveStateSP.AudibleAlert
 CUE_SLOTS = {getattr(_ASP, field): slot for slot, (field, _) in canopy_sounds.SLOTS.items()}
 _params = Params()
 _live = None
+_local_tok = None
+
+
+def _tok():
+  global _local_tok
+  if _local_tok is None:
+    _local_tok = locallink.token()
+  return _local_tok
+
+
+def _gate(h):
+  """Dec 2: hudd also listens on the hotspot (canopy/locallink.py): anyone but loopback (Tailscale arrives as
+  loopback) needs the local token. /local hands the token out, to loopback only. False when the request is answered."""
+  addr = (getattr(h, "client_address", None) or ("127.0.0.1", 0))[0]
+  headers = getattr(h, "headers", None) or {}
+  if not locallink.is_local(addr) and not locallink.allowed(addr, headers, _tok()):
+    h._json(401, {"ok": False, "error": "token"})
+    return False
+  if getattr(h, "path", "").partition("?")[0] == "/local":
+    if not locallink.is_local(addr):
+      h._json(403, {"ok": False})
+    else:
+      h._json(200, {"ok": True, "token": _tok(), "id": locallink.token_id(_tok()), "port": PORT,
+                    "beacon": locallink.BEACON_PORT})
+    return False
+  return True
 
 
 def _live_video():
@@ -1089,6 +1116,8 @@ class H(BaseHTTPRequestHandler):
     self.wfile.write(fr.jpeg)
 
   def do_POST(self):
+    if not _gate(self):
+      return
     path = self.path.split("?")[0]
     if path == "/settings":
       # the head unit's Comma switches (canopy/settings_api.py): steering settings only while parked
@@ -1168,6 +1197,8 @@ class H(BaseHTTPRequestHandler):
     return self._json(200, {"ok": True, "banner": banner.current()})
 
   def do_DELETE(self):
+    if not _gate(self):
+      return
     path, _, q = self.path.partition("?")
     if path != "/banner":
       return self._json(404, {"ok": False})
@@ -1175,6 +1206,8 @@ class H(BaseHTTPRequestHandler):
     return self._json(200, {"ok": True, "cleared": banner.clear(src)})
 
   def do_GET(self):
+    if not _gate(self):
+      return
     path = self.path.split("?")[0]
     if path == "/banner":
       return self._json(200, {"banner": banner.current()})
@@ -1235,7 +1268,8 @@ def main():
     pass
   threading.Thread(target=pump, daemon=True).start()
   threading.Thread(target=lookahead_loop, daemon=True).start()
-  srv = ThreadingHTTPServer(("127.0.0.1", PORT), H)
+  locallink.start_beacon(PORT, _tok())   # Dec 2: the head unit finds hudd on the hotspot
+  srv = ThreadingHTTPServer(("0.0.0.0", PORT), H)   # every interface; _allowed() keeps non-loopback callers to the token
   srv.daemon_threads = True
   srv.serve_forever()
 
