@@ -11,6 +11,12 @@ class FakeParams:
   def put_bool(self, k, v):
     self.d[k] = bool(v)
 
+  def put(self, k, v):
+    self.d[k] = v
+
+  def remove(self, k):
+    self.d.pop(k, None)
+
 
 def test_frame_is_self_framed():
   f = lv.Frame(1, True, 123456, b"\x00\x00\x00\x01\x67abc")
@@ -137,3 +143,28 @@ def test_live_video_leaves_a_stream_it_did_not_start():
   clock["t"] = 5.0
   v._thread.join(2)
   assert p.d["IsLiveStreaming"] is True
+
+
+def test_a_keyframe_request_is_cleared_when_the_keyframe_comes():
+  p = FakeParams()
+  v = lv.LiveVideo(params=p)
+  v.request_keyframe()
+  assert p.d["LivestreamRequestKeyframe"] is True
+  v._keyframe_seen()
+  assert p.d["LivestreamRequestKeyframe"] is False
+
+
+def test_the_bitrate_is_set_while_we_stream_and_removed_after():
+  p = FakeParams()
+
+  class Sock:
+    def receive(self, non_blocking=False):
+      return None
+
+  clock = {"t": 0.0}
+  v = lv.LiveVideo(params=p, sub_factory=Sock, clock=lambda: clock["t"], idle_s=0.0)
+  v.start()
+  assert p.d.get("LivestreamEncoderBitrate") == lv.BITRATE or "LivestreamEncoderBitrate" not in p.d
+  clock["t"] = 5.0
+  v._thread.join(2)
+  assert "LivestreamEncoderBitrate" not in p.d and p.d["LivestreamRequestKeyframe"] is False

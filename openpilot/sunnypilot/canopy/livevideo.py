@@ -20,6 +20,7 @@ KEYFRAME_FLAG = 0x8          # V4L2_BUF_FLAG_KEYFRAME on the encode index
 RING = 90                    # frames kept for readers (4.5 s at 20 fps)
 LAG_FRAMES = 3               # behind by more than this: skip to the next keyframe
 IDLE_S = 20.0                # the encoder stays on this long after the last reader
+BITRATE = 3_000_000          # Dec 2: with P-frames 3 Mbit/s is clean at 1344 x 760 x 20 fps (the encoder's default is 5)
 MAGIC = b"CVF1"
 
 
@@ -107,10 +108,22 @@ class LiveVideo:
     return self._params
 
   def request_keyframe(self):
+    """Ask the encoder for one keyframe. encoderd reads the param before every frame and never clears it, so the pump
+    clears it when the keyframe arrives: left set, every frame was an IDR (about 24 KB each, 4 Mbit/s for a picture a
+    P-frame stream gives at a fraction of that)."""
+    self._kf_wanted = True
     try:
       self._p().put_bool("LivestreamRequestKeyframe", True)
     except Exception:
       pass
+
+  def _keyframe_seen(self):
+    if getattr(self, "_kf_wanted", False):
+      self._kf_wanted = False
+      try:
+        self._p().put_bool("LivestreamRequestKeyframe", False)
+      except Exception:
+        pass
 
   def start(self):
     self.hub.touch()
@@ -120,6 +133,7 @@ class LiveVideo:
       try:
         p = self._p()
         if not p.get_bool("IsLiveStreaming"):
+          p.put("LivestreamEncoderBitrate", BITRATE)   # read by encoderd before every frame
           p.put_bool("IsLiveStreaming", True)
           self._we_started = True
       except Exception as e:
@@ -151,6 +165,8 @@ class LiveVideo:
           ev = messaging.log_from_bytes(msg)
           ed = getattr(ev, ev.which())
           key = bool(int(ed.idx.flags) & KEYFRAME_FLAG)
+          if key:
+            self._keyframe_seen()
           self.hub.publish(key, int(ed.idx.timestampEof) // 1000, bytes(ed.header) + bytes(ed.data))
           self.frames += 1
         except Exception as e:
@@ -163,7 +179,10 @@ class LiveVideo:
       self._thread = None
       if self._we_started:
         try:
-          self._p().put_bool("IsLiveStreaming", False)
+          p = self._p()
+          p.put_bool("IsLiveStreaming", False)
+          p.put_bool("LivestreamRequestKeyframe", False)
+          p.remove("LivestreamEncoderBitrate")
         except Exception:
           pass
         self._we_started = False
