@@ -1079,6 +1079,7 @@ class H(BaseHTTPRequestHandler):
     try:
       self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
       self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 256 * 1024)
+      self.connection.settimeout(3.0)   # Dec 2: a reader that vanished without a reset (the hotspot dropped) must not hold a write for minutes
     except OSError:
       pass
 

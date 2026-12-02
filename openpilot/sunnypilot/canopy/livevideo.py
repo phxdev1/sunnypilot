@@ -189,5 +189,6 @@ def stream(live, write, stopped, lag_frames=LAG_FRAMES):
       live.request_keyframe()
       last = f.seq
       continue
+    live.hub.touch()   # before a write that may block, so a slow reader never lets the encoder idle out
     write(f.packed())
     last, need_key = f.seq, False
