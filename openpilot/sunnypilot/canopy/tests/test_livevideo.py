@@ -1,0 +1,139 @@
+from openpilot.sunnypilot.canopy import livevideo as lv
+
+
+class FakeParams:
+  def __init__(self):
+    self.d = {}
+
+  def get_bool(self, k):
+    return bool(self.d.get(k))
+
+  def put_bool(self, k, v):
+    self.d[k] = bool(v)
+
+
+def test_frame_is_self_framed():
+  f = lv.Frame(1, True, 123456, b"\x00\x00\x00\x01\x67abc")
+  b = f.packed()
+  assert int.from_bytes(b[:4], "big") == len(f.data) and b[4] == 1 and int.from_bytes(b[5:13], "big") == 123456 and b[13:] == f.data
+
+
+def test_hub_after_waits_for_a_keyframe_when_asked():
+  h = lv.Hub()
+  h.publish(False, 1, b"p1")
+  h.publish(True, 2, b"k2")
+  h.publish(False, 3, b"p3")
+  assert h.after(0, 0.01).data == b"p1"
+  assert h.after(0, 0.01, need_key=True).data == b"k2"
+  assert h.after(3, 0.01) is None
+
+
+def test_hub_ring_drops_the_oldest():
+  h = lv.Hub(ring=3)
+  for i in range(5):
+    h.publish(i == 0, i, bytes([i]))
+  assert h.after(0, 0.01).data == bytes([2])
+
+
+class FakeLive:
+  def __init__(self, hub):
+    self.hub, self.keys, self.starts = hub, 0, 0
+
+  def start(self):
+    self.starts += 1
+
+  def request_keyframe(self):
+    self.keys += 1
+
+
+def test_stream_starts_on_a_keyframe_and_skips_when_behind():
+  h = lv.Hub()
+  live = FakeLive(h)
+  out = []
+  h.publish(False, 1, b"old")   # before the reader: never sent
+  frames = iter([(False, b"p-before-key"), (True, b"K1"), (False, b"p1"), (False, b"p2")])
+
+  def write(b):
+    out.append(b)
+    try:
+      k, d = next(frames)
+      h.publish(k, 0, d)
+    except StopIteration:
+      pass
+
+  stop = {"n": 0}
+
+  def stopped():
+    stop["n"] += 1
+    return stop["n"] > 12
+
+  # feed the first frames before streaming
+  k, d = next(frames)
+  h.publish(k, 0, d)
+  k, d = next(frames)
+  h.publish(k, 0, d)
+  lv.stream(live, write, stopped)
+  sent = [o[13:] for o in out[1:]]
+  assert out[0] == lv.MAGIC
+  assert sent[0] == b"K1" and b"p-before-key" not in sent and b"old" not in sent
+  assert b"p1" in sent
+
+
+def test_stream_drops_to_the_next_keyframe_when_far_behind():
+  h = lv.Hub()
+  live = FakeLive(h)
+  out = []
+  calls = {"n": 0}
+
+  def write(b):
+    out.append(b)
+    calls["n"] += 1
+    if calls["n"] == 1:
+      h.publish(True, 0, b"K0")
+    elif calls["n"] == 2:   # after K0 went out, the reader falls 6 frames behind
+      for i in range(6):
+        h.publish(False, 0, b"p%d" % i)
+      h.publish(True, 0, b"K1")
+
+  n = {"i": 0}
+
+  def stopped():
+    n["i"] += 1
+    return n["i"] > 8
+
+  lv.stream(live, write, stopped)
+  sent = [o[13:] for o in out[1:]]
+  assert sent[:2] == [b"K0", b"K1"]
+
+
+def test_live_video_turns_the_encoder_on_and_off():
+  p = FakeParams()
+
+  class Sock:
+    def receive(self, non_blocking=False):
+      return None
+
+  clock = {"t": 0.0}
+  v = lv.LiveVideo(params=p, sub_factory=Sock, clock=lambda: clock["t"], idle_s=0.0)
+  clock["t"] = 0.0
+  v.start()
+  assert p.d.get("LivestreamRequestKeyframe") is True
+  clock["t"] = 5.0
+  v._thread.join(2)
+  assert p.d.get("IsLiveStreaming") is False
+
+
+def test_live_video_leaves_a_stream_it_did_not_start():
+  p = FakeParams()
+  p.d["IsLiveStreaming"] = True   # comma connect is already watching
+
+  class Sock:
+    def receive(self, non_blocking=False):
+      return None
+
+  clock = {"t": 0.0}
+  v = lv.LiveVideo(params=p, sub_factory=Sock, clock=lambda: clock["t"], idle_s=0.0)
+  v.start()
+  clock["t"] = 5.0
+  v._thread.join(2)
+  assert p.d["IsLiveStreaming"] is True

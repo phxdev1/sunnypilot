@@ -102,6 +102,7 @@ from openpilot.sunnypilot.canopy import leadkind
 from openpilot.sunnypilot.canopy import lookahead_local
 from openpilot.sunnypilot.canopy import parking as canopy_parking
 from openpilot.sunnypilot.canopy import parkcam
+from openpilot.sunnypilot.canopy import livevideo
 from openpilot.sunnypilot.canopy import settings_api
 from openpilot.sunnypilot.canopy import signal_read
 from openpilot.sunnypilot.canopy import sounds as canopy_sounds
@@ -159,6 +160,15 @@ HEADS_MAX_BYTES = 8 * 1024  # one head json, anything bigger is not a head
 _ASP = custom.SelfdriveStateSP.AudibleAlert
 CUE_SLOTS = {getattr(_ASP, field): slot for slot, (field, _) in canopy_sounds.SLOTS.items()}
 _params = Params()
+_live = None
+
+
+def _live_video():
+  """The one live video pump hudd shares between readers."""
+  global _live
+  if _live is None:
+    _live = livevideo.LiveVideo()
+  return _live
 _GPS = get_gps_location_service(_params)
 _lk = {"obj": None}
 _la = {"view": None, "t": 0.0, "err": None, "n": 0}
@@ -1029,6 +1039,30 @@ class H(BaseHTTPRequestHandler):
     except (BrokenPipeError, ConnectionResetError, OSError):
       pass  # the reader left
 
+  def _video(self):
+    """Dec 2: the road camera as live H.264 (canopy/livevideo.py): openpilot's own livestream encoder, framed as
+    CVF1 records. A reader that falls behind skips to the next keyframe, so the view never lags. The same off flags
+    as /camera end it."""
+    import socket
+    self.close_connection = True
+    self.send_response(200)
+    self.send_header("Content-Type", "application/x-canopy-h264")
+    self.send_header("Cache-Control", "no-store")
+    self.end_headers()
+    try:
+      self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+      self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 256 * 1024)
+    except OSError:
+      pass
+
+    def write(b):
+      self.wfile.write(b)
+      self.wfile.flush()
+    try:
+      livevideo.stream(_live_video(), write, lambda: os.path.exists(OFF_FLAG) or os.path.exists(PARKCAM_OFF))
+    except (BrokenPipeError, ConnectionResetError, OSError):
+      pass  # the reader left
+
   def _frame(self):
     """One frame, for a caller that wants a picture and not a stream (GET /frame).
 
@@ -1157,6 +1191,8 @@ class H(BaseHTTPRequestHandler):
       return self._json(200, {"garage": garage_state()})
     if path == "/lot":
       return self._json(200, {"lot": lot_state()})
+    if path == "/video":
+      return self._video()
     if path == "/camera":
       return self._mjpeg()
     if path == "/frame":

@@ -1,0 +1,193 @@
+"""The road camera as live H.264 for the head unit (GET /video on hudd).
+
+openpilot already has a hardware encoder for comma's own live view: stream_encoderd runs while the param
+IsLiveStreaming is set and publishes livestreamNarrowRoadEncodeData (H.264, 1280 x 720 here, a keyframe every
+5 frames). This module turns it on while a head unit watches, reads its frames on one thread and hands them to every
+reader. The JPEG feed (parkcam.py) stays as the fallback.
+
+The wire format is small and self-framed so the phone needs no H.264 parsing to find a frame:
+  b"CVF1", then per frame: u32 length (big endian), u8 flags (1 = keyframe), u64 pts in microseconds, payload.
+The payload is Annex B: a keyframe carries SPS and PPS in front (the encoder's header field).
+
+A reader that falls behind never builds a queue: when it is more than LAG_FRAMES behind the newest frame it skips to
+the next keyframe (asking the encoder for one), so the picture jumps forward instead of drifting seconds late.
+"""
+import threading
+import time
+
+TOPIC = "livestreamNarrowRoadEncodeData"
+KEYFRAME_FLAG = 0x8          # V4L2_BUF_FLAG_KEYFRAME on the encode index
+RING = 90                    # frames kept for readers (4.5 s at 20 fps)
+LAG_FRAMES = 3               # behind by more than this: skip to the next keyframe
+IDLE_S = 20.0                # the encoder stays on this long after the last reader
+MAGIC = b"CVF1"
+
+
+class Frame:
+  __slots__ = ("seq", "key", "pts_us", "data")
+
+  def __init__(self, seq, key, pts_us, data):
+    self.seq, self.key, self.pts_us, self.data = seq, key, pts_us, data
+
+  def packed(self):
+    n = len(self.data)
+    return n.to_bytes(4, "big") + bytes([1 if self.key else 0]) + int(self.pts_us).to_bytes(8, "big") + self.data
+
+
+class Hub:
+  """The newest frames, in order, for any number of readers."""
+
+  def __init__(self, ring=RING, clock=time.monotonic):
+    self._cv = threading.Condition()
+    self._frames = []
+    self._seq = 0
+    self._ring = ring
+    self._clock = clock
+    self._touched = clock()
+
+  def publish(self, key, pts_us, data):
+    with self._cv:
+      self._seq += 1
+      self._frames.append(Frame(self._seq, bool(key), pts_us, bytes(data)))
+      if len(self._frames) > self._ring:
+        del self._frames[:len(self._frames) - self._ring]
+      self._cv.notify_all()
+
+  def touch(self):
+    self._touched = self._clock()
+
+  def idle_s(self):
+    return self._clock() - self._touched
+
+  def newest_seq(self):
+    with self._cv:
+      return self._seq
+
+  def last_key_seq(self):
+    """The seq of the newest keyframe held, or 0."""
+    with self._cv:
+      for f in reversed(self._frames):
+        if f.key:
+          return f.seq
+      return 0
+
+  def after(self, last, timeout, need_key=False):
+    """The next frame after seq last (the next keyframe when need_key), waiting up to timeout; None on timeout."""
+    end = self._clock() + timeout
+    with self._cv:
+      while True:
+        for f in self._frames:
+          if f.seq > last and (f.key or not need_key):
+            return f
+        left = end - self._clock()
+        if left <= 0:
+          return None
+        self._cv.wait(left)
+
+
+class LiveVideo:
+  """Turns the livestream encoder on while someone watches and pumps its frames into a Hub."""
+
+  def __init__(self, params=None, sub_factory=None, clock=time.monotonic, idle_s=IDLE_S):
+    self.hub = Hub(clock=clock)
+    self._params = params
+    self._sub_factory = sub_factory
+    self._clock = clock
+    self._idle_s = idle_s
+    self._lock = threading.Lock()
+    self._thread = None
+    self._we_started = False
+    self.frames = 0
+    self.err = None
+
+  def _p(self):
+    if self._params is None:
+      from openpilot.common.params import Params
+      self._params = Params()
+    return self._params
+
+  def request_keyframe(self):
+    try:
+      self._p().put_bool("LivestreamRequestKeyframe", True)
+    except Exception:
+      pass
+
+  def start(self):
+    self.hub.touch()
+    with self._lock:
+      if self._thread is not None:
+        return
+      try:
+        p = self._p()
+        if not p.get_bool("IsLiveStreaming"):
+          p.put_bool("IsLiveStreaming", True)
+          self._we_started = True
+      except Exception as e:
+        self.err = type(e).__name__
+      self._thread = threading.Thread(target=self._run, name="canopy-livevideo", daemon=True)
+      self._thread.start()
+    self.request_keyframe()
+
+  def _sub(self):
+    if self._sub_factory is not None:
+      return self._sub_factory()
+    from openpilot.cereal import messaging
+    return messaging.sub_sock(TOPIC, conflate=False, timeout=200)
+
+  def _run(self):
+    try:
+      sock = self._sub()
+    except Exception as e:
+      self.err = type(e).__name__
+      self._stop()
+      return
+    try:
+      while self.hub.idle_s() <= self._idle_s:
+        msg = sock.receive(non_blocking=False) if hasattr(sock, "receive") else None
+        if msg is None:
+          continue
+        try:
+          from openpilot.cereal import messaging
+          ev = messaging.log_from_bytes(msg)
+          ed = getattr(ev, ev.which())
+          key = bool(int(ed.idx.flags) & KEYFRAME_FLAG)
+          self.hub.publish(key, int(ed.idx.timestampEof) // 1000, bytes(ed.header) + bytes(ed.data))
+          self.frames += 1
+        except Exception as e:
+          self.err = type(e).__name__
+    finally:
+      self._stop()
+
+  def _stop(self):
+    with self._lock:
+      self._thread = None
+      if self._we_started:
+        try:
+          self._p().put_bool("IsLiveStreaming", False)
+        except Exception:
+          pass
+        self._we_started = False
+
+
+def stream(live, write, stopped, lag_frames=LAG_FRAMES):
+  """Write frames from live to write() until stopped() or the reader leaves (write raises). Starts on a keyframe and
+  skips forward to the next keyframe whenever this reader is more than lag_frames behind, so it never lags."""
+  live.start()
+  write(MAGIC)
+  k = live.hub.last_key_seq()   # start on the newest keyframe held (at most a GOP old) so a picture shows at once
+  last, need_key = (k - 1 if k else live.hub.newest_seq()), True
+  if not k:
+    live.request_keyframe()
+  while not stopped():
+    live.hub.touch()
+    f = live.hub.after(last, 0.25, need_key)
+    if f is None:
+      live.start()   # the pump ends itself when idle or on a failure; a reader still here brings it back
+      continue
+    if not need_key and live.hub.newest_seq() - f.seq > lag_frames:
+      need_key = True   # this reader is behind: drop to the next keyframe
+      live.request_keyframe()
+      last = f.seq
+      continue
+    write(f.packed())
+    last, need_key = f.seq, False
