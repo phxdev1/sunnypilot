@@ -28,7 +28,7 @@ import numpy as np
 from PIL import Image
 
 CAM_CHANNEL = "cameraRoad"
-CAM_FPS = 5.0          # parking is slow, and the head unit is on the car's LTE
+CAM_FPS = 12.0         # Dec 2: the live road view; the head unit reaches the comma over the phone's hotspot, and a frame costs about 10 ms (fast_jpeg)
 CAM_WIDTH = 640        # long side before encoding: about 25 KB a frame at quality 70
 CAM_QUALITY = 70
 MAX_W = 1920           # a caller may ask for the full frame, never more than it is
@@ -122,6 +122,42 @@ def stream_of(channel):
   return pick("VISION_STREAM_ROAD", "VISION_STREAM_NARROW_ROAD", default=0)
 
 
+_Y_LUT = [min(255, max(0, round((i - 16) * 255 / 219))) for i in range(256)]     # BT.601 limited to full range: JPEG's YCbCr is full
+_C_LUT = [min(255, max(0, round((i - 128) * 255 / 224 + 128))) for i in range(256)]
+
+
+def fast_jpeg(buf, width=CAM_WIDTH, quality=CAM_QUALITY):
+  """Dec 2: an NV12 camera buffer straight to JPEG as (bytes, w, h), or None. JPEG is YCbCr itself, so the planes go to the
+  encoder as they are (decimated by slicing, levels by a lookup in C) with no RGB maths in numpy: about 10 ms a frame
+  against 60 for rgb() plus encode(), which held the live view near 3 fps."""
+  try:
+    w, h, stride = int(buf.width), int(buf.height), int(buf.stride)
+    data = getattr(buf, "data", None)
+    raw = np.frombuffer(data if data is not None else buf.buf, dtype=np.uint8)
+    uv_off = int(getattr(buf, "uv_offset", 0) or stride * h)
+    if raw.size < uv_off + stride * (h // 2):
+      return None
+    k = max(1, w // int(width)) if width else 1
+    if k > 1 and k % 2:
+      k -= 1   # an even step keeps luma and chroma the same size (chroma is already half)
+    y = np.ascontiguousarray(raw[:stride * h].reshape(h, stride)[::k, :w:k])
+    kc = max(1, k // 2)
+    uv = raw[uv_off:uv_off + stride * (h // 2)].reshape(h // 2, stride)[:, :(w // 2) * 2].reshape(h // 2, w // 2, 2)[::kc, ::kc]
+    Y = Image.fromarray(y).point(_Y_LUT)
+    U = Image.fromarray(np.ascontiguousarray(uv[..., 0])).point(_C_LUT)
+    V = Image.fromarray(np.ascontiguousarray(uv[..., 1])).point(_C_LUT)
+    if U.size != Y.size:
+      U, V = U.resize(Y.size), V.resize(Y.size)
+    im = Image.merge("YCbCr", (Y, U, V))
+    if im.width > int(width) * 1.2:
+      im = im.resize((int(width), max(1, int(round(im.height * int(width) / float(im.width))))))
+    out = io.BytesIO()
+    im.save(out, "JPEG", quality=int(quality))
+    return out.getvalue(), int(im.width), int(im.height)
+  except Exception:
+    return None
+
+
 class VisionSource:
   """The road camera as frames, decimated toward the size they are sent at. recv_frame() is the whole interface."""
 
@@ -145,6 +181,16 @@ class VisionSource:
     if buf is None:
       return None
     return rgb(buf, self.target_w)
+
+  def recv_jpeg(self, width, quality):
+    """The next frame as (jpeg, w, h) by fast_jpeg, or None."""
+    try:
+      if not self._c.is_connected() and not self._c.connect(False):
+        return None
+      buf = self._c.recv(200)
+    except Exception:
+      return None
+    return None if buf is None else fast_jpeg(buf, width, quality)
 
 
 class Frame:
@@ -269,18 +315,21 @@ class Grabber:
         self._thread = None
       return
     try:
+      fast = hasattr(source, "recv_jpeg")
       while self.hub.idle_s() <= self.idle_s:
-        img = source.recv_frame()
-        if img is None:
-          self.sleep(0.02)
-          continue
-        out = encode(img, self.width, self.quality)
+        t0 = self.clock()
+        if fast:
+          out = source.recv_jpeg(self.width, self.quality)
+        else:
+          img = source.recv_frame()
+          out = None if img is None else encode(img, self.width, self.quality)
         if out is None:
+          self.sleep(0.02)
           continue
         self.hub.publish(out[0], out[1], out[2])
         self.frames += 1
-        # one frame per 1/fps, however fast the camera runs
-        self.sleep(max(0.0, 1.0 / max(0.5, self.fps) - 0.005))
+        # one frame per 1/fps, however fast the camera runs; the time spent making this one counts toward it
+        self.sleep(max(0.0, 1.0 / max(0.5, self.fps) - (self.clock() - t0)))
     finally:
       with self._lock:
         self._thread = None

@@ -866,3 +866,19 @@ def test_rgb_reads_a_padded_buffer_as_camerad_serves_it():
   buf = types.SimpleNamespace(width=w, height=h, stride=stride, uv_offset=uv_off, data=raw.data)
   out = parkcam.rgb(buf, 672)
   assert out is not None and out.shape == (380, 672, 3) and out.mean() > 250
+
+
+def test_fast_jpeg_encodes_a_padded_buffer_without_rgb_maths():
+  import io
+  from PIL import Image
+  w, h, stride, pad_h = 1344, 760, 1408, 768
+  uv_off = stride * pad_h
+  raw = np.zeros(uv_off + stride * (h // 2), dtype=np.uint8)
+  raw[:stride * h] = 235
+  raw[uv_off:] = 128
+  buf = types.SimpleNamespace(width=w, height=h, stride=stride, uv_offset=uv_off, data=raw.data)
+  out = parkcam.fast_jpeg(buf, 640, 70)
+  assert out is not None and (out[1], out[2]) == (672, 380)
+  im = Image.open(io.BytesIO(out[0])).convert("RGB")
+  assert np.asarray(im).mean() > 245   # limited-range white comes out white
+  assert parkcam.fast_jpeg(types.SimpleNamespace(width=8, height=4, stride=8, uv_offset=32, data=b"\x00" * 4)) is None
