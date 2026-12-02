@@ -68,7 +68,9 @@ def rgb(buf, target_w=None):
     if raw.size < uv_off + stride * (h // 2):
       return None
     k = 1 if not target_w else max(1, int(w // int(target_w)))
-    yp = raw[:uv_off].reshape(h, stride)[::k, :w][:, ::k].astype(np.float32)
+    # Dec 2: camerad pads the luma plane to an aligned height (uv_offset 1408 x 768 for a 760-row frame), so the luma is the
+    # first stride * h bytes, not everything before uv_offset: reshape(h, stride) of the padded plane threw, and rgb() said None
+    yp = raw[:stride * h].reshape(h, stride)[::k, :w][:, ::k].astype(np.float32)
     pairs = raw[uv_off:uv_off + stride * (h // 2)].reshape(h // 2, stride)[:, :(w // 2) * 2]
     uvp = pairs.reshape(h // 2, w // 2, 2)[::k, ::k]
     u = np.repeat(np.repeat(uvp[..., 0], 2, axis=0), 2, axis=1)

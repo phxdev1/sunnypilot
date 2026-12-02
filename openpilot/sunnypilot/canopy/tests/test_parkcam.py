@@ -854,3 +854,15 @@ def test_signal_change_goes_to_the_car_at_once(monkeypatch):
   assert q.get_nowait()["state"] == "green"
   hudd.publish_signal(None, 20.0)
   assert q.get_nowait()["state"] == "none"
+
+
+def test_rgb_reads_a_padded_buffer_as_camerad_serves_it():
+  # Dec 2, from the car: 1344 x 760, stride 1408, uv_offset 1081344 (the luma plane padded to 768 rows)
+  w, h, stride, pad_h = 1344, 760, 1408, 768
+  uv_off = stride * pad_h
+  raw = np.zeros(uv_off + stride * (h // 2), dtype=np.uint8)
+  raw[:stride * h] = 235
+  raw[uv_off:] = 128
+  buf = types.SimpleNamespace(width=w, height=h, stride=stride, uv_offset=uv_off, data=raw.data)
+  out = parkcam.rgb(buf, 672)
+  assert out is not None and out.shape == (380, 672, 3) and out.mean() > 250
