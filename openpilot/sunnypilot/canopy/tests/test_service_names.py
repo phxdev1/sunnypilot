@@ -18,7 +18,8 @@ SERVICES = OPENPILOT / "cereal" / "services.py"
 CLIENTS = ("SubMaster", "PubMaster", "sub_sock", "pub_sock")
 
 # the canopy modules that build a client at all: checked so a new one cannot slip past requested_names unnoticed
-SUBSCRIBERS = ("hudd.py", "light_probe.py")
+SUBSCRIBERS = ("hudd.py", "light_probe.py", "livevideo.py")
+CALIBRATION_SUBSCRIBERS = ("hudd.py", "light_probe.py")   # livevideo reads only the encoder's stream
 
 
 def service_names() -> set[str]:
@@ -50,6 +51,9 @@ def requested_names(path: Path) -> list[tuple[str, int, str]]:
       continue
     first = node.args[0]
     if isinstance(first, ast.Name):  # a module constant such as hudd's _GPS: resolved at runtime, not a literal
+      continue
+    if isinstance(first, ast.Constant) and isinstance(first.value, str):   # sub_sock("name"): one service, a bare string
+      out.append((path.name, node.lineno, first.value))
       continue
     if not isinstance(first, (ast.List, ast.Tuple, ast.Set)):
       continue
@@ -100,7 +104,7 @@ def _calls_a_client(path: Path) -> bool:
   return False
 
 
-@pytest.mark.parametrize("mod", SUBSCRIBERS)
+@pytest.mark.parametrize("mod", CALIBRATION_SUBSCRIBERS)
 def test_calibration_subscriptions_use_the_renamed_service(mod):
   """liveCalibration became extrinsicsCalibration in cereal: every canopy subscriber must ask for the name that exists."""
   names = [(m, line, name) for m, line, name in requested_names(CANOPY / mod) if name in ("liveCalibration", "extrinsicsCalibration")]

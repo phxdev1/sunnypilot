@@ -154,7 +154,7 @@ class LiveVideo:
     if self._sub_factory is not None:
       return self._sub_factory()
     from openpilot.cereal import messaging
-    return messaging.sub_sock(TOPIC, conflate=False, timeout=200)
+    return messaging.sub_sock("livestreamNarrowRoadEncodeData", conflate=False, timeout=200)   # = TOPIC; a literal so the service-name test reads it
 
   def _run(self):
     try:
