@@ -59,3 +59,16 @@ def test_rows_append_rotate_and_become_training_rows(tmp_path):
 
 def test_a_short_vector_is_refused_rather_than_trained_on():
     assert light_log.as_training([{"kind": "read", "f": [1.0, 2.0], "y": "red"}]) == []
+
+
+def test_probe_logs_a_stopped_red_track_once_the_light_is_behind(tmp_path):
+  from openpilot.sunnypilot.canopy import light_probe
+  p = light_probe.Probe(log_path=str(tmp_path / "l.jsonl"), publish=False)
+  ev = {"state": "red", "conf": 0.9, "m": 3.0, "lat": 33.4, "lon": -111.9, "box": [1, 2, 3, 4], "f": [0.1] * 11}
+  for t in (0.0, 1.0, 2.0, 3.0):   # stopped at the line with the plan calling red
+    p.log.add(ev, 0.0, "red", t)
+    p._last_read = t
+  p.idle(now=20.0)   # no light in reach for a while: the track closes
+  lines = (tmp_path / "l.jsonl").read_text().splitlines()
+  assert lines and all('"y":"red"' in ln for ln in lines)
+  assert not p.log.rows

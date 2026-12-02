@@ -347,22 +347,30 @@ def light_probe_loop():
 
 def _light_probe_frames():
   """The lamp read, built fresh on each retry: vision client, probe and its vote state included."""
-  from openpilot.cereal import messaging
+  # Dec 2: msgq's VisionIpc, as parkcam and leadkind read the camera (messaging.VisionIpcClient does not exist: this
+  # thread died on its first line every drive since it was written, so the colour read never ran)
+  from msgq.visionipc import VisionIpcClient
   from openpilot.sunnypilot.canopy import light_probe
 
-  vipc = messaging.VisionIpcClient("cameraWideRoad", messaging.VisionIpcConfig.DEFAULT)
-  buf = messaging.VisionBuf()
+  vipc = VisionIpcClient("camerad", parkcam.stream_of("cameraWideRoad"), True)
   probe = light_probe.Probe()
   _LIGHT["err"] = None
   while True:
-    if not vipc.recv(buf=buf):
-      time.sleep(0.05)
+    if not vipc.is_connected() and not vipc.connect(False):
+      time.sleep(0.5)
       continue
-    img = light_probe._bgr(buf)
-    if img is None:
+    buf = vipc.recv(200)
+    if buf is None:
       continue
     cur = _last.get("frame") or {}
-    ev = probe.feed(img, cur.get("signal"))
+    sig = cur.get("signal")
+    if not probe.due(sig):   # the colour pass runs at LAMP_HZ near a mapped light only: skip the frame before converting it
+      probe.idle(time.monotonic())
+      continue
+    img = light_probe.Nv12.of(buf)   # read where needed: a half-size pass for blobs, the lamp's crop at full size
+    if img is None:
+      continue
+    ev = probe.feed(img, sig, cur.get("mph"))
     if ev is not None:
       _LIGHT["reads"] = probe.reads
       _LIGHT["state"] = ev["state"]

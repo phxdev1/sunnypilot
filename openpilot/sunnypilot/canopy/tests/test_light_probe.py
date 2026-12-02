@@ -84,3 +84,34 @@ def test_a_read_at_the_wrong_distance_is_not_the_same_light(tmp_path):
     assert other["m"] == 95.0
     # signal_color.for_signal refuses it for the light at 22 m
     assert signal_color.for_signal(22.0, 0.6) is None or signal_color.for_signal(22.0, 0.6)["m"] != 95.0
+
+
+def _nv12_of(bgr, stride_pad=64, h_pad=8):
+  import cv2
+  h, w = bgr.shape[:2]
+  i420 = cv2.cvtColor(bgr, cv2.COLOR_BGR2YUV_I420)
+  y = i420[:h]
+  u = i420[h:h + h // 4].reshape(h // 2, w // 2)
+  v = i420[h + h // 4:].reshape(h // 2, w // 2)
+  stride = w + stride_pad
+  raw = np.zeros(stride * (h + h_pad) + stride * (h // 2), dtype=np.uint8)
+  raw[:stride * h].reshape(h, stride)[:, :w] = y
+  uv = raw[stride * (h + h_pad):].reshape(h // 2, stride)
+  uv[:, 0:w:2] = u
+  uv[:, 1:w:2] = v
+  return light_probe.Nv12(raw, w, h, stride, stride * (h + h_pad))
+
+
+def test_nv12_reader_matches_the_picture_and_finds_the_lamp():
+  import cv2
+  img = np.full((380, 672, 3), 40, np.uint8)
+  cv2.circle(img, (336, 120), 9, (40, 40, 240), -1)   # a red lamp, upper middle
+  fr = _nv12_of(img)
+  full = fr.bgr(0, 0, 672, 380)
+  assert np.abs(full.astype(int) - img.astype(int)).mean() < 6
+  cands = fr.candidates(min_area_frac=1e-5)
+  assert cands, "the lamp is found on the half-size pass"
+  x0, y0, x1, y1 = cands[0]["box"]
+  assert x0 <= 336 <= x1 and y0 <= 120 <= y1
+  crop = fr.crop_bgr(cands[0]["box"])
+  assert crop is not None and crop.shape[0] > 10 and crop[..., 2].max() > 200

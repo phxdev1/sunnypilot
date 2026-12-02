@@ -15,7 +15,10 @@ carries "prep" and this file validates the vector length against it.
 import json
 import os
 
-import cv2
+try:
+  import cv2
+except ImportError:   # the comma has no OpenCV: the same calls in numpy and Pillow (cvlite.py)
+  from openpilot.sunnypilot.canopy import cvlite as cv2
 import numpy as np
 
 MODEL_PATH = os.environ.get("CANOPY_LIGHT_MODEL", "/data/canopy/light_model.json")
