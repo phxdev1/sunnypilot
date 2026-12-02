@@ -493,6 +493,14 @@ def test_the_camera_stream_is_multipart_jpeg_and_stops_on_the_flag(monkeypatch, 
 
   class G:
     hub = Hub()
+    starts = 0
+
+    def touched(self):
+      pass
+
+    def start(self):
+      G.starts += 1
+      return True
 
   monkeypatch.setattr(hudd.parkcam, "grabber", lambda *a: G())
 
@@ -564,6 +572,14 @@ def test_frame_is_one_jpeg_with_the_streams_headers(monkeypatch, tmp_path):
 
   class G:
     hub = Hub()
+    starts = 0
+
+    def touched(self):
+      pass
+
+    def start(self):
+      G.starts += 1
+      return True
 
   monkeypatch.setattr(hudd.parkcam, "grabber", lambda *a: G())
 
@@ -615,6 +631,14 @@ def test_frame_answers_no_frame_when_the_camera_has_given_none(monkeypatch, tmp_
 
   class G:
     hub = Hub()
+    starts = 0
+
+    def touched(self):
+      pass
+
+    def start(self):
+      G.starts += 1
+      return True
 
   monkeypatch.setattr(hudd.parkcam, "grabber", lambda *a: G())
   f = FakeGet()
@@ -742,3 +766,39 @@ def test_road_view_projects_the_plan_for_a_drive_client(monkeypatch):
   hudd._rv["t"] = 0.0
   q.drive = False
   assert hudd.road_view(FakeSM(), 20.0) is None      # no drive client: no cost
+
+
+def test_readers_start_the_grabber(monkeypatch, tmp_path):
+  """Review of 6e8c8ae23: /camera and /frame read the hub, and the hub never starts the capture loop."""
+  hudd = _load_hudd(monkeypatch)
+  monkeypatch.setattr(hudd, "OFF_FLAG", str(tmp_path / "hud_off"))
+  monkeypatch.setattr(hudd, "PARKCAM_OFF", str(tmp_path / "parkcam_off"))
+  made = []
+
+  class Src:
+    def recv_frame(self):
+      import numpy as np
+      return np.zeros((40, 64, 3), dtype=np.uint8)
+
+  def grab(*a):
+    g = parkcam.Grabber(fps=30, width=64, quality=50, source_factory=Src)
+    made.append(g)
+    return g
+
+  monkeypatch.setattr(hudd.parkcam, "grabber", grab)
+  f = FakeGet("/frame")
+  hudd.H._frame(f)
+  assert made and made[0].frames >= 1, "the grabber never ran"
+  assert f.status == 200
+
+
+def test_camera_args_refuse_an_unknown_camera(monkeypatch):
+  hudd = _load_hudd(monkeypatch)
+  assert hudd.camera_args("cam=../../etc")[0] == parkcam.CAM_CHANNEL
+
+
+def test_grabbers_do_not_pile_up(monkeypatch):
+  monkeypatch.setattr(parkcam, "_GRAB", {})
+  for w in range(100, 100 + 20 * 10, 10):
+    parkcam.grabber(parkcam.CAM_CHANNEL, w)
+  assert len(parkcam._GRAB) <= parkcam.MAX_GRABBERS

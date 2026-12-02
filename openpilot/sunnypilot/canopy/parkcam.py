@@ -33,6 +33,7 @@ CAM_WIDTH = 640        # long side before encoding: about 25 KB a frame at quali
 CAM_QUALITY = 70
 MAX_W = 1920           # a caller may ask for the full frame, never more than it is
 MAX_FPS = 30.0
+MAX_GRABBERS = 8       # distinct size/rate combinations kept; idle ones go first
 IDLE_S = 20.0          # with no client for this long, the grabber stops and encodes nothing
 
 # The model's path points are dense near the car; the masks keep every other one past the first few.
@@ -203,6 +204,10 @@ class Grabber:
       self._thread.start()
       return True
 
+  def running(self) -> bool:
+    with self._lock:
+      return self._thread is not None and self._thread.is_alive()
+
   def touched(self) -> None:
     """A client read (or asked for) a frame this moment: keep the grabber awake."""
     self.hub.touch()
@@ -260,6 +265,9 @@ def grabber(cam=CAM_CHANNEL, width=CAM_WIDTH, quality=CAM_QUALITY, fps=CAM_FPS) 
   with _GRAB_LOCK:
     g = _GRAB.get(key)
     if g is None:
+      if len(_GRAB) >= MAX_GRABBERS:   # every distinct query made one; forget the ones that are not running
+        for k in [k for k, v in _GRAB.items() if not v.running()]:
+          del _GRAB[k]
       g = Grabber(fps=fps, width=width, quality=quality, channel=cam)
       _GRAB[key] = g
     return g

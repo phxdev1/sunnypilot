@@ -114,6 +114,21 @@ MJPEG_BOUNDARY = "canopyframe"
 FRAME_WAIT_S = 4.0   # GET /frame waits this long for the camera's first frame before saying none
 
 
+CAMERAS = ("cameraRoad", "cameraWideRoad", "cameraDriver")
+FRAME_FRESH_S = 1.0   # /frame serves the hub's newest only while it is this young; an older one is from before the grabber slept
+
+
+def camera(qs: str):
+  """The shared grabber for these query args, woken: started (a no-op while it runs) and marked as read.
+
+  Readers pull its hub, and the hub alone never starts the capture loop, so every reader goes through here.
+  """
+  g = parkcam.grabber(*camera_args(qs))
+  g.touched()
+  g.start()
+  return g
+
+
 def camera_args(qs: str):
   """(cam, width, quality, fps) from a query string, clamped, defaults when missing or junk.
 
@@ -129,7 +144,7 @@ def camera_args(qs: str):
       v = default
     return max(lo, min(hi, v))
 
-  cam = q.get("cam") or parkcam.CAM_CHANNEL
+  cam = q.get("cam") if q.get("cam") in CAMERAS else parkcam.CAM_CHANNEL   # only a camera the comma has, never a raw string into VisionIpc
   return cam, int(num("w", parkcam.CAM_WIDTH, 80, parkcam.MAX_W)), int(num("q", parkcam.CAM_QUALITY, 20, 95)), num("fps", parkcam.CAM_FPS, 1.0, parkcam.MAX_FPS)
 VOICE_FILE = os.path.join(banner.BANNER_DIR, "voice_merge.json")
 VOICE_STATE = os.path.join(banner.BANNER_DIR, "voice_merge_state.json")
@@ -952,7 +967,8 @@ class H(BaseHTTPRequestHandler):
     /data/canopy/hud_off or parkcam_off ends a stream already open. This handler only pulls the hub,
     so a slow reader is handed the newest frame and never holds up the camera.
     """
-    hub = parkcam.grabber(*camera_args(self.path.partition("?")[2])).hub
+    g = camera(self.path.partition("?")[2])
+    hub = g.hub
     self.close_connection = True
     self.send_response(200)
     self.send_header("Content-Type", f"multipart/x-mixed-replace; boundary={MJPEG_BOUNDARY}")
@@ -963,6 +979,7 @@ class H(BaseHTTPRequestHandler):
       while not os.path.exists(OFF_FLAG) and not os.path.exists(PARKCAM_OFF):
         fr = hub.next(last, 0.2)   # waits on this thread only; also keeps the camera awake
         if fr is None:
+          g.start()   # the loop ends itself when the camera source fails or idles; a reader still here brings it back
           continue
         last = fr.seq
         self.wfile.write((f"--{MJPEG_BOUNDARY}\r\nContent-Type: image/jpeg\r\nContent-Length: {len(fr.jpeg)}\r\n"
@@ -981,8 +998,11 @@ class H(BaseHTTPRequestHandler):
     """
     if os.path.exists(OFF_FLAG) or os.path.exists(PARKCAM_OFF):
       return self._json(503, {"ok": False, "error": "off"})
-    hub = parkcam.grabber(*camera_args(self.path.partition("?")[2])).hub
-    fr = hub.latest() or hub.next(0, FRAME_WAIT_S)
+    hub = camera(self.path.partition("?")[2]).hub
+    fr = hub.latest()
+    t = getattr(fr, "t", None)
+    if fr is None or (t is not None and time.monotonic() - t > FRAME_FRESH_S):
+      fr = hub.next(fr.seq if fr is not None else 0, FRAME_WAIT_S)
     if fr is None:
       return self._json(503, {"ok": False, "error": "no frame"})
     self.send_response(200)

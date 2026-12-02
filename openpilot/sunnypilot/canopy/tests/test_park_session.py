@@ -132,6 +132,12 @@ class Grab:
   def latest(self):
     return None if not self.n else types.SimpleNamespace(seq=self.n, jpeg=self.jpeg, w=64, h=40)
 
+  def touched(self):
+    pass
+
+  def start(self):
+    return True
+
 
 def _load_hudd(monkeypatch):
   """hudd as-is on the comma, or with its few load-time imports stubbed off it (as test_parkcam)."""
