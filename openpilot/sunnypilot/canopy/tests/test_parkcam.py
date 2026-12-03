@@ -77,6 +77,26 @@ def test_masks_carry_path_lanes_and_edges():
     assert -0.2 <= p[0] <= 1.2 and -0.2 <= p[1] <= 1.2   # just off frame is kept, so a line stays whole
 
 
+def test_ribbons_are_closed_strips_that_narrow_with_distance():
+  """Dec 2: each line also comes as a strip with a real width, so paint narrows toward the horizon."""
+  m = parkcam.mask_lines(model(), CONF, parkcam.projector(), path_z=1.2)
+  rib = m["rib"]
+  assert len(rib["lanes"]) == 4 and len(rib["edges"]) == 2
+  p = rib["path"]
+  assert len(p) >= 8 and len(p) % 4 == 0           # left side then right side, a point pair each
+  n = len(p) // 4
+  left = [(p[2 * i], p[2 * i + 1]) for i in range(n)]
+  right = [(p[2 * (2 * n - 1 - i)], p[2 * (2 * n - 1 - i) + 1]) for i in range(n)]
+  widths = [abs(r[0] - l[0]) for l, r in zip(left, right)]
+  assert widths[0] > widths[-1] > 0                # wide near the car, narrow far out
+  assert all(-0.2 <= v <= 1.2 for v in p)
+
+
+def test_a_ribbon_with_no_points_on_the_frame_is_empty():
+  assert parkcam.ribbon([], 0.9, CONF, parkcam.projector()) == []
+  assert parkcam.ribbon([(-5.0, 0.0, 0.0), (-4.0, 0.0, 0.0)], 0.9, CONF, parkcam.projector()) == []   # behind the camera
+
+
 def test_no_model_is_no_masks():
   assert parkcam.mask_lines(None, CONF, parkcam.projector()) is None
 
@@ -300,7 +320,8 @@ class FakeSM:
       "narrowRoadCameraState": types.SimpleNamespace(sensor="ar0231"),
       "modelV2": model(),
       "selfdriveState": types.SimpleNamespace(enabled=True),
-      "carState": types.SimpleNamespace(vEgo=20.1168),   # 45 mph
+      "carState": types.SimpleNamespace(vEgo=20.1168, steeringAngleDeg=-12.34),   # 45 mph
+      "carControl": types.SimpleNamespace(latActive=True),
     }
 
   def __getitem__(self, k):
@@ -761,7 +782,9 @@ def test_road_view_projects_the_plan_for_a_drive_client(monkeypatch):
   assert v["engaged"] is True and v["mph"] == 45.0
   assert len(v["path"]) > 0 and len(v["lanes"]) == 4 and len(v["edges"]) == 2
   assert isinstance(v["objects"], list) and len(v["objects"]) == 1   # the one lead in the fake model
-  assert "lat" not in v and "lon" not in v
+  assert "lon" not in v and "latitude" not in v   # no position of the car
+  assert v["steer_deg"] == -12.3 and v["lat"] is True
+  assert len(v["rib"]["path"]) >= 8
   assert hudd.road_view(FakeSM(), 10.05) is None     # thinned to the camera rate
   hudd._rv["t"] = 0.0
   q.drive = False
@@ -882,3 +905,13 @@ def test_fast_jpeg_encodes_a_padded_buffer_without_rgb_maths():
   im = Image.open(io.BytesIO(out[0])).convert("RGB")
   assert np.asarray(im).mean() > 245   # limited-range white comes out white
   assert parkcam.fast_jpeg(types.SimpleNamespace(width=8, height=4, stride=8, uv_offset=32, data=b"\x00" * 4)) is None
+
+
+def test_a_lead_box_stands_on_the_road():
+  """Dec 2: z is down in the car frame, so the box's bottom edge is where the car meets the road and it rises from there."""
+  v = parkcam.projector()
+  lead = types.SimpleNamespace(prob=0.9, x=[28.0], y=[0.0])
+  box = parkcam.lead_boxes([lead], CONF, v, lift=1.22)[0]
+  ground = parkcam.project_points([(28.0, 0.0, 0.0)], CONF, v, lift_z=1.22)[0]
+  assert box[3] == pytest.approx(ground[1], abs=1e-3)
+  assert box[1] < box[3]

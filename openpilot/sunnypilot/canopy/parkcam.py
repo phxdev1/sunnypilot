@@ -469,7 +469,42 @@ def mask_lines(model, conf, view, path_z=0.0):
     "lanes": [project_points(_line(ln, MASK_IDX), conf, view) for ln in list(getattr(model, "laneLines", []))[:4]],
     "lane_probs": [round(float(p), 2) for p in getattr(model, "laneLineProbs", [])],
     "edges": [project_points(_line(e, MASK_IDX), conf, view) for e in list(getattr(model, "roadEdges", []))[:2]],
+    # Dec 2: the same lines as strips with a real width on the road, so they narrow with distance the way
+    # paint does: the path as wide as the car, lane lines and road edges a few centimetres
+    "rib": {
+      "path": ribbon(_line(model.position, MASK_IDX), PATH_HALF_M, conf, view, lift_z=path_z),
+      "lanes": [ribbon(_line(ln, MASK_IDX), LANE_HALF_M, conf, view) for ln in list(getattr(model, "laneLines", []))[:4]],
+      "edges": [ribbon(_line(e, MASK_IDX), EDGE_HALF_M, conf, view) for e in list(getattr(model, "roadEdges", []))[:2]],
+    },
   }
+
+
+PATH_HALF_M = 0.9    # the comma's own UI draws the plan this wide either side
+LANE_HALF_M = 0.06
+EDGE_HALF_M = 0.05
+
+
+def ribbon(pts, half, conf, view, lift_z=0.0):
+  """A line as a closed strip half metres either side, normalized image points [x, y, x, y, ...]: the left
+  side near to far, then the right side far to near. Only the first unbroken run of points whose both
+  sides land in the picture (the nearest model points sit under the camera), [] when under two."""
+  left = project_points([(x, y - half, z) for x, y, z in pts], conf, view, lift_z=lift_z)
+  right = project_points([(x, y + half, z) for x, y, z in pts], conf, view, lift_z=lift_z)
+  run = []
+  for a, b in zip(left, right):
+    if a is None or b is None:
+      if run:
+        break
+      continue
+    run.append((a, b))
+  if len(run) < 2:
+    return []
+  out = []
+  for a, _ in run:
+    out += [round(a[0], 3), round(a[1], 3)]
+  for _, b in reversed(run):
+    out += [round(b[0], 3), round(b[1], 3)]
+  return out
 
 
 # ---- the cars the model sees -------------------------------------------------------------------
@@ -494,7 +529,7 @@ def lead_boxes(leads, conf, view, lift=0.0, prob_min=LEAD_PROB, max_n=3):
         continue
       x, y = float(lead.x[0]), -float(lead.y[0])
       pts = [(x, y + dy, 0.0) for dy in (-LEAD_W_M / 2.0, LEAD_W_M / 2.0)]
-      pts += [(x, y + dy, LEAD_H_M) for dy in (-LEAD_W_M / 2.0, LEAD_W_M / 2.0)]
+      pts += [(x, y + dy, -LEAD_H_M) for dy in (-LEAD_W_M / 2.0, LEAD_W_M / 2.0)]   # Dec 2: z is down in this frame, so the roof is -h (it was +h: the box hung under the road)
       got = project_points(pts, conf, view, lift_z=lift, keep_off=True)
       if any(p is None for p in got):
         continue

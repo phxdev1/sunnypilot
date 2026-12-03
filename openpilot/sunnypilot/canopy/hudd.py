@@ -979,7 +979,7 @@ def parking_view(sm, now) -> dict | None:
 
 _view = {"t": 0.0}
 _rv = {"t": 0.0}
-ROADVIEW_S = 0.2   # road-view masks with the camera: 5 a second while a drive client is connected
+ROADVIEW_S = 0.1   # road-view masks: 10 a second (the frame pump's rate) while a drive client is connected; the head unit eases between them
 
 
 def road_view(sm, now) -> dict | None:
@@ -1022,6 +1022,11 @@ def road_view(sm, now) -> dict | None:
     m["mph"] = round(float(sm["carState"].vEgo) * 2.23694, 1)
   except Exception:
     m["mph"] = None
+  try:   # Dec 2: the wheel as it is, and whether openpilot is the one turning it
+    m["steer_deg"] = round(float(sm["carState"].steeringAngleDeg), 1)
+    m["lat"] = bool(sm["carControl"].latActive)
+  except Exception:
+    m["steer_deg"], m["lat"] = None, False
   m["type"] = "road_view"
   m["t"] = round(time.time(), 2)
   return m
