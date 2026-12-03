@@ -60,6 +60,7 @@ HOME_HOLD_S = 1.0
 
 # mapped lot and the shape of a pull-in
 LOT_MAX_MPH = 12.0       # slow enough to be looking for a space, not driving past the lot
+LEAVE_M = 250.0          # Dec 2: within this of where the drive started (and not yet past it) we are leaving, not parking
 EXIT_MPH = 18.0          # past this he is back on the road
 LOAD_MPH = 20.0          # only parse the index this slow, so it never stalls the planner on a freeway
 LOT_HOLD_S = 1.5
@@ -191,6 +192,10 @@ class Parking:
     self._bearing = None
     self.home_dist = None
 
+    # Dec 2: where this drive started, so leaving a lot is not taken for arriving at one
+    self.origin = None
+    self.origin_area = None
+    self.left_origin = False
     # mapped lot
     self.idx = None
     self._idx_t = -1e9
@@ -348,6 +353,23 @@ class Parking:
     self._trace_t = now
     self.trace.append((now, round(mph, 1), round(steer, 0), None if lane is None else round(float(lane), 2)))
 
+  def _leaving(self, gps, here) -> bool:
+    """Dec 2: True while the car is still on its way out of where this drive started: inside the lot it started in, or
+    within LEAVE_M of the drive's first fix, until it has once been LEAVE_M away. hudd (and this object) starts with
+    the car, so the first fix is where the drive began."""
+    lat, lon = gps.latitude, gps.longitude
+    if self.origin is None:
+      self.origin = (lat, lon)
+      self.origin_area = here
+    if self.left_origin:
+      return False
+    if self.origin_area is not None and here is not None and here == self.origin_area:
+      return True   # still in the lot it started in, however big the lot
+    if dist_m(self.origin[0], self.origin[1], lat, lon) > LEAVE_M:
+      self.left_origin = True
+      return False
+    return True
+
   def _maneuver(self, now) -> bool:
     """The shape of a pull-in: creeping, at least one stop, the wheel worked, all inside the window."""
     win = [e for e in self.trace if now - e[0] <= MANEUVER_WINDOW_S]
@@ -488,12 +510,15 @@ class Parking:
       brg = getattr(gps, "bearingDeg", None)
     except Exception:
       brg = None
+    leaving = self._leaving(gps, here)
 
     if not self.active:
       live = []
       if self._home_ready(d, gear, mph, brg):
         live.append("home_spot")
-      if here is not None:
+      if leaving:
+        pass   # Dec 2 (Mark): on the way out of where this drive started, parking makes no sense: no lot or pull-in start
+      elif here is not None:
         if gear == "drive" and mph < LOT_MAX_MPH:
           live.append("lot_map")
       elif gear == "drive" and mph < MANEUVER_MAX_MPH and self._maneuver(now):

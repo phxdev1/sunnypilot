@@ -199,6 +199,7 @@ def ses(tmp_path, monkeypatch):
                         request_path=str(s.req),
                         post=lambda *a, **k: s.posts.append(a), clear=lambda src, now=None: s.clears.append(src),
                         live_path=str(s.live), log_path=str(s.log))
+  s.m.left_origin = True   # these sessions arrive (Dec 2: leaving the drive's own start is not parking)
   s.hudd = _load_hudd(monkeypatch)
   monkeypatch.setattr(s.hudd, "PARKING_LIVE", str(s.live))
   monkeypatch.setattr(s.hudd, "OFF_FLAG", str(s.off))

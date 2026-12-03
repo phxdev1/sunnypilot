@@ -76,6 +76,7 @@ def ctx(tmp_path, monkeypatch):
   c.m = parking.Parking(garage_path=str(c.garage), index_path=str(c.idx), bays_path=str(c.bays),
                         request_path=str(c.req), post=post, clear=clear, live_path=str(c.live),
                         log_path=str(c.log))
+  c.m.left_origin = True   # these tests arrive at the lot; leaving is tested on its own below (Dec 2)
   c.post, c.clear = post, clear
   return c
 
@@ -460,6 +461,7 @@ def test_home_releases_steering_and_a_lot_does_not(ctx):
   m2 = parking.Parking(garage_path=str(ctx.garage), index_path=str(ctx.idx), bays_path=str(ctx.bays),
                        request_path=str(ctx.req), post=ctx.post, clear=ctx.clear,
                        live_path=None, log_path=None)
+  m2.left_origin = True
   start_lot(m2)
   assert m2.where == "lot" and not any(p[0][0] == "parking_release" for p in ctx.posts[2:])
 
@@ -554,3 +556,24 @@ def test_a_tap_still_ends_a_tapped_visit(ctx):
   tap(ctx.req, 2)
   assert ctx.m.update(None, CS(), 1.0, now=1000.0 + parking.TAP_GAP_S + 0.1) is True
   assert not ctx.m.active and ctx.m.last_event[1]["reason"] == "tap"
+
+
+# ---- Dec 2: leaving is not parking --------------------------------------------------------------------
+
+
+def test_driving_out_of_the_lot_the_drive_started_in_starts_nothing(ctx):
+  write_index(ctx.idx, [square(LAT, LON)])
+  ctx.m.left_origin = False   # the drive starts here, in the lot
+  for t in range(0, 20):
+    assert not ctx.m.update(Gps(), CS(), 2.2, now=1000.0 + t)
+  assert not ctx.m.active
+
+
+def test_coming_back_to_that_lot_later_starts_it(ctx):
+  write_index(ctx.idx, [square(LAT, LON)])
+  ctx.m.left_origin = False
+  ctx.m.update(Gps(), CS(), 2.2, now=1000.0)   # started in the lot
+  ctx.m.update(far(), CS(), 20.0, now=1100.0)  # drove away
+  ctx.m.update(Gps(), CS(), 2.2, now=2000.0)   # came back
+  assert ctx.m.update(Gps(), CS(), 2.2, now=2001.6)
+  assert ctx.m.active
