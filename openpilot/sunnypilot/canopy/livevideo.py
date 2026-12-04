@@ -18,7 +18,7 @@ import time
 TOPIC = "livestreamNarrowRoadEncodeData"
 KEYFRAME_FLAG = 0x8          # V4L2_BUF_FLAG_KEYFRAME on the encode index
 RING = 90                    # frames kept for readers (4.5 s at 20 fps)
-LAG_FRAMES = 3               # behind by more than this: skip to the next keyframe
+LAG_FRAMES = 8               # Dec 4: behind by more than this (400 ms): skip to the next keyframe. 3 (150 ms) tripped on ordinary hotspot jitter and the skips showed as stutter; the phone now paces playout itself
 IDLE_S = 20.0                # the encoder stays on this long after the last reader
 BITRATE = 3_000_000          # Dec 2: with P-frames 3 Mbit/s is clean at 1344 x 760 x 20 fps (the encoder's default is 5)
 MAGIC = b"CVF1"

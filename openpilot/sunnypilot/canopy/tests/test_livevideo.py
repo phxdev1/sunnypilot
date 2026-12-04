@@ -96,8 +96,8 @@ def test_stream_drops_to_the_next_keyframe_when_far_behind():
     calls["n"] += 1
     if calls["n"] == 1:
       h.publish(True, 0, b"K0")
-    elif calls["n"] == 2:   # after K0 went out, the reader falls 6 frames behind
-      for i in range(6):
+    elif calls["n"] == 2:   # after K0 went out, the reader falls 10 frames behind (more than LAG_FRAMES, 8 since Dec 4)
+      for i in range(10):
         h.publish(False, 0, b"p%d" % i)
       h.publish(True, 0, b"K1")
 
