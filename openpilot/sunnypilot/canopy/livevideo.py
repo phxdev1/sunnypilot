@@ -20,7 +20,7 @@ KEYFRAME_FLAG = 0x8          # V4L2_BUF_FLAG_KEYFRAME on the encode index
 RING = 90                    # frames kept for readers (4.5 s at 20 fps)
 LAG_FRAMES = 8               # Dec 4: behind by more than this (400 ms): skip to the next keyframe. 3 (150 ms) tripped on ordinary hotspot jitter and the skips showed as stutter; the phone now paces playout itself
 IDLE_S = 20.0                # the encoder stays on this long after the last reader
-BITRATE = 3_000_000          # Dec 2: with P-frames 3 Mbit/s is clean at 1344 x 760 x 20 fps (the encoder's default is 5)
+BITRATE = 2_000_000          # Dec 4: HEVC with a long GOP (Dec 2 was H.264, 3 Mbit/s); the UDP sender adapts it from the head unit's reports
 MAGIC = b"CVF1"
 
 
@@ -33,14 +33,18 @@ def wall_us(eof_ns, boot_now=None, wall_now=None):
 
 
 class Frame:
-  __slots__ = ("seq", "key", "pts_us", "data")
+  __slots__ = ("seq", "key", "pts_us", "data", "hevc")
 
-  def __init__(self, seq, key, pts_us, data):
-    self.seq, self.key, self.pts_us, self.data = seq, key, pts_us, data
+  def __init__(self, seq, key, pts_us, data, hevc=False):
+    self.seq, self.key, self.pts_us, self.data, self.hevc = seq, key, pts_us, data, hevc
+
+  def flags(self):
+    """bit 0 keyframe, bit 1 HEVC (Dec 4: LivestreamCodec; a head unit picks its decoder from the first keyframe)."""
+    return (1 if self.key else 0) | (2 if self.hevc else 0)
 
   def packed(self):
     n = len(self.data)
-    return n.to_bytes(4, "big") + bytes([1 if self.key else 0]) + int(self.pts_us).to_bytes(8, "big") + self.data
+    return n.to_bytes(4, "big") + bytes([self.flags()]) + int(self.pts_us).to_bytes(8, "big") + self.data
 
 
 class Hub:
@@ -54,10 +58,10 @@ class Hub:
     self._clock = clock
     self._touched = clock()
 
-  def publish(self, key, pts_us, data):
+  def publish(self, key, pts_us, data, hevc=False):
     with self._cv:
       self._seq += 1
-      self._frames.append(Frame(self._seq, bool(key), pts_us, bytes(data)))
+      self._frames.append(Frame(self._seq, bool(key), pts_us, bytes(data), bool(hevc)))
       if len(self._frames) > self._ring:
         del self._frames[:len(self._frames) - self._ring]
       self._cv.notify_all()
@@ -125,6 +129,13 @@ class LiveVideo:
     except Exception:
       pass
 
+  def set_bitrate(self, bps):
+    """Dec 4: the UDP sender's adaptive bitrate. encoderd reads the param before every frame."""
+    try:
+      self._p().put("LivestreamEncoderBitrate", int(bps))
+    except Exception:
+      pass
+
   def _keyframe_seen(self):
     if getattr(self, "_kf_wanted", False):
       self._kf_wanted = False
@@ -175,7 +186,8 @@ class LiveVideo:
           key = bool(int(ed.idx.flags) & KEYFRAME_FLAG)
           if key:
             self._keyframe_seen()
-          self.hub.publish(key, wall_us(int(ed.idx.timestampEof)), bytes(ed.header) + bytes(ed.data))
+          hevc = str(ed.idx.type) == "fullHEVC"
+          self.hub.publish(key, wall_us(int(ed.idx.timestampEof)), bytes(ed.header) + bytes(ed.data), hevc)
           self.frames += 1
         except Exception as e:
           self.err = type(e).__name__

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdlib>
 #include <vector>
 
@@ -65,7 +66,15 @@ struct EncoderSettings {
 
   static EncoderSettings StreamEncoderSettings() {
     int _stream_bitrate = getenv("STREAM_BITRATE") ? atoi(getenv("STREAM_BITRATE")) : 5'000'000;
-    return EncoderSettings{.encode_type = cereal::EncodeIndex::Type::QCAMERA_H264, .bitrate = _stream_bitrate , .gop_size = 5};
+    // Dec 4 canopy (Mark: compress the stream): HEVC and a long GOP by default. The head unit's UDP receiver asks for a
+    // keyframe (LivestreamRequestKeyframe) whenever it loses a frame, so a keyframe every 5 frames only cost bits and
+    // packet bursts. Both are params, read when the encoder starts: LivestreamCodec=h264 brings back comma connect's view.
+    Params params;
+    std::string codec = params.get("LivestreamCodec");
+    std::string gop_s = params.get("LivestreamGop");
+    int gop = gop_s.empty() ? 100 : std::max(5, std::min(600, atoi(gop_s.c_str())));
+    auto type = codec == "h264" ? cereal::EncodeIndex::Type::QCAMERA_H264 : cereal::EncodeIndex::Type::FULL_H_E_V_C;
+    return EncoderSettings{.encode_type = type, .bitrate = _stream_bitrate, .gop_size = gop};
   }
 };
 

@@ -79,3 +79,48 @@ def test_serve_sends_new_frames_to_a_subscriber_over_real_udp():
   assert b"".join(g[20:] for g in got) == b"K" * 3000 and got[0][3] == 1
   stop.set()
   th.join(2)
+
+
+def _xor_rebuild(dgrams, drop):
+  """What the head unit does: rebuild the one dropped piece of a group from the others and the parity."""
+  data = [d for i, d in enumerate(dgrams) if i != drop]
+  par = [d for d in data if d[3] & uv.FLAG_PARITY][0]
+  total = int.from_bytes(par[20:24], "big")
+  x = bytearray(par[24:])
+  for d in data:
+    if not d[3] & uv.FLAG_PARITY:
+      for j, b in enumerate(d[20:]):
+        x[j] ^= b
+  idx = int.from_bytes(dgrams[drop][8:10], "big")
+  n = (total + uv.PIECE - 1) // uv.PIECE
+  size = total - idx * uv.PIECE if idx == n - 1 else uv.PIECE
+  return bytes(x[:size])
+
+
+def test_parity_rebuilds_any_one_lost_piece_per_group():
+  data = bytes((i * 7) % 251 for i in range(5000))   # 5 pieces, one group
+  ds = uv.datagrams(3, False, 9, data, hevc=True)
+  assert len(ds) == 6 and ds[-1][3] & uv.FLAG_PARITY and ds[0][3] & 2   # HEVC flagged
+  for drop in range(5):
+    assert _xor_rebuild(ds, drop) == ds[drop][20:]
+
+
+def test_long_frames_get_a_parity_per_eight_pieces():
+  ds = uv.datagrams(1, True, 0, b"x" * (uv.PIECE * 17 + 3))
+  assert sum(1 for d in ds if d[3] & uv.FLAG_PARITY) == 3 and len(ds) == 18 + 3
+
+
+def test_rate_backs_off_on_loss_and_climbs_when_clean():
+  r = uv.Rate(2_000_000)
+  assert r.report(50, 100) == 1_400_000
+  assert r.report(3, 100) is None and r.report(3, 100) is None
+  assert r.report(3, 100) == 1_540_000   # three clean seconds: up 10 %
+  for _ in range(20):
+    r.report(100, 900)
+  assert r.bps == uv.RATE_MIN
+
+
+def test_reports_are_parsed():
+  s = uv.Subs("t")
+  assert s.on_datagram(b"CUR1t 12 180", ("192.168.43.2", 1)) == "report" and s.reports == [(12, 180)]
+  assert s.on_datagram(b"CUR1bad 12 180", ("192.168.43.2", 1)) is None

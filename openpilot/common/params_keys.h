@@ -79,6 +79,8 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"LiveDelay", {PERSISTENT | BACKUP, BYTES}},
     {"LiveParameters", {PERSISTENT, JSON}},
     {"LiveParametersV2", {PERSISTENT, BYTES}},
+    {"LivestreamCodec", {PERSISTENT | DONT_LOG, STRING, "hevc"}},   // Dec 4 canopy: hevc or h264 for the live streams (h264 for comma connect's WebRTC view)
+    {"LivestreamGop", {PERSISTENT | DONT_LOG, INT, "100"}},          // Dec 4 canopy: frames between keyframes; viewers ask for one when they lose a frame
     {"LivestreamEncoderBitrate", {CLEAR_ON_MANAGER_START | DONT_LOG, INT}},
     {"LivestreamRequestKeyframe", {CLEAR_ON_MANAGER_START | DONT_LOG, BOOL}},
     {"LiveTorqueParameters", {PERSISTENT | DONT_LOG, BYTES}},
