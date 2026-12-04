@@ -73,7 +73,7 @@ struct EncoderSettings {
     std::string codec = params.get("LivestreamCodec");
     std::string gop_s = params.get("LivestreamGop");
     int gop = gop_s.empty() ? 100 : std::max(5, std::min(600, atoi(gop_s.c_str())));
-    auto type = codec == "h264" ? cereal::EncodeIndex::Type::QCAMERA_H264 : cereal::EncodeIndex::Type::FULL_H_E_V_C;
+    auto type = codec == "hevc" ? cereal::EncodeIndex::Type::FULL_H_E_V_C : cereal::EncodeIndex::Type::QCAMERA_H264;   // h264 unless asked: an older head unit decodes only H.264
     return EncoderSettings{.encode_type = type, .bitrate = _stream_bitrate, .gop_size = gop};
   }
 };
