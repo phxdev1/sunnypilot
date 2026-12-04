@@ -1330,6 +1330,10 @@ def main():
   threading.Thread(target=lookahead_loop, daemon=True).start()
   start_light_probe()  # the colour read: wide camera in, signal_color event out
   locallink.start_beacon(PORT, _tok())   # Dec 2: the head unit finds hudd on the hotspot
+  from openpilot.sunnypilot.canopy import udpvideo   # Dec 4: the same live video over UDP (low latency; GET /video stays the fallback)
+  threading.Thread(target=udpvideo.serve, args=(_live_video(), _tok(), lambda: False),
+                   kwargs={"paused": lambda: os.path.exists(OFF_FLAG) or os.path.exists(PARKCAM_OFF)},
+                   daemon=True, name="canopy-udpvideo").start()
   srv = ThreadingHTTPServer(("0.0.0.0", PORT), H)   # every interface; _allowed() keeps non-loopback callers to the token
   srv.daemon_threads = True
   srv.serve_forever()
