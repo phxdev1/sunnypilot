@@ -19,6 +19,8 @@ import time
 FEATURE = "assist_torque"
 CFG_PATH = "/data/canopy/assist_level"
 LOG_PATH = "/data/canopy/assist_torque.jsonl"
+LATCH_PATH = "/data/canopy/assist_latch"  # holds the wall time of the last fault latch
+LATCH_HOLD_S = 3600.0  # a latch survives restarts for this long, then re-arms by itself
 STOCK_NM = 1.0
 MAX_NM = 2.0
 LEVEL_MIN = 1
@@ -66,8 +68,11 @@ def write_level(level: int, path: str = CFG_PATH) -> None:
 
 
 class AssistTorque:
-  def __init__(self, cfg_path=CFG_PATH, log_path=LOG_PATH, target=None):
+  def __init__(self, cfg_path=CFG_PATH, log_path=LOG_PATH, target=None, latch_path=LATCH_PATH):
     self.cfg_path = cfg_path
+    self.latch_path = latch_path
+    self.now = time.time
+    self.file_latched = False
     self.log_path = log_path
     self.n = 0
     self.level = LEVEL_MIN
@@ -87,6 +92,29 @@ class AssistTorque:
     nm = min(MAX_NM, max(STOCK_NM, level_to_nm(level)))
     return level, nm
 
+  def _latch_fresh(self) -> bool:
+    """A latch written within LATCH_HOLD_S. Unreadable counts as latched: fail toward stock."""
+    try:
+      with open(self.latch_path, encoding="utf-8") as f:
+        t = float(f.read().strip())
+    except FileNotFoundError:
+      return False
+    except Exception:
+      return True
+    return self.now() - t < LATCH_HOLD_S
+
+  def _write_latch(self) -> None:
+    try:
+      parent = os.path.dirname(self.latch_path)
+      if parent:
+        os.makedirs(parent, exist_ok=True)
+      tmp = f"{self.latch_path}.tmp"
+      with open(tmp, "w", encoding="utf-8") as f:
+        f.write(f"{self.now():.3f}\n")
+      os.replace(tmp, self.latch_path)
+    except Exception:
+      pass
+
   def _log(self, rec: dict) -> None:
     try:
       parent = os.path.dirname(self.log_path)
@@ -101,18 +129,22 @@ class AssistTorque:
     try:
       if self.n % READ_EVERY == 0:
         self.level, self.configured = self._read_cfg()
+        self.file_latched = self._latch_fresh()
       self.n += 1
 
-      if self.latched:
+      # A fault while we are set above stock latches back to stock, whether or not lateral is
+      # active right now, and the latch is written to a file so a restart cannot clear it.
+      if steer_fault_temp and self.configured > STOCK_NM and not self.latched:
+        self._log({"t": time.time(), "event": "fault_latch", "level": self.level,
+                   "nm": self.configured, "v": v_ego, "lat_active": lat_active})
+        self.latched = True
+        self._write_latch()
+
+      if self.latched or self.file_latched:
         applied = STOCK_NM
       else:
         # anything above stock only counts below MAX_MPH
         applied = self.configured if v_ego < MAX_MPH * MPH_TO_MS else STOCK_NM
-        if steer_fault_temp and lat_active and applied > STOCK_NM:
-          self._log({"t": time.time(), "event": "fault_latch", "level": self.level,
-                     "nm": applied, "v": v_ego})
-          self.latched = True
-          applied = STOCK_NM
 
       if applied != self.applied:
         self._log({"t": time.time(), "event": "applied", "level": self.level, "nm": applied,

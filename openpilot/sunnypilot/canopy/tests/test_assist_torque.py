@@ -17,7 +17,8 @@ def make(tmp_path, body=None):
     cfg.write_text(body)
   log = tmp_path / "assist_torque.jsonl"
   target = DummyTarget()
-  return AssistTorque(cfg_path=str(cfg), log_path=str(log), target=target), log, target
+  return AssistTorque(cfg_path=str(cfg), log_path=str(log), target=target,
+                      latch_path=str(tmp_path / "assist_latch")), log, target
 
 
 def test_cfg_path_is_the_level_file():
@@ -133,3 +134,37 @@ def test_write_clamps(tmp_path):
 
 def test_write_never_raises_on_bad_path(tmp_path):
   write_level(3, str(tmp_path))  # a directory
+
+
+def test_fault_with_lateral_inactive_still_latches(tmp_path):
+  at, _, _ = make(tmp_path, "5")
+  assert at.update(5.0, True, False) == 1.0
+  assert at.update(5.0, False, True) == 1.0
+
+
+def test_latch_survives_a_restart(tmp_path):
+  at, _, _ = make(tmp_path, "5")
+  at.update(5.0, True, True)
+  again, _, _ = make(tmp_path, "5")
+  assert again.update(5.0, False, True) == 1.0
+
+
+def test_latch_expires_after_the_hold(tmp_path):
+  from openpilot.sunnypilot.canopy.assist_torque import LATCH_HOLD_S
+  at, _, _ = make(tmp_path, "3")
+  at.update(5.0, True, True)
+  later, _, _ = make(tmp_path, "3")
+  later.now = lambda: __import__("time").time() + LATCH_HOLD_S + 1
+  assert later.update(5.0, False, True) == 1.5
+
+
+def test_fault_at_stock_writes_no_latch(tmp_path):
+  at, _, _ = make(tmp_path)
+  at.update(5.0, True, True)
+  assert not (tmp_path / "assist_latch").exists()
+
+
+def test_unreadable_latch_fails_toward_stock(tmp_path):
+  (tmp_path / "assist_latch").write_text("not a time")
+  at, _, _ = make(tmp_path, "5")
+  assert at.update(5.0, False, True) == 1.0
