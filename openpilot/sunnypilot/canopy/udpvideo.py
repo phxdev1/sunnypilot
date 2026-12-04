@@ -8,6 +8,7 @@ unit asks for a keyframe (a PLI) so the picture is whole again within one frame 
 Wire format, version 1, all big endian. Head unit to comma, on UDP PORT:
   b"CUS1" + token (utf-8)       subscribe and keep alive; sent every 0.5 s. Expires after SUB_TTL_S without one.
   b"CUP1" + token               picture loss: send a keyframe now.
+  b"CUH1" + token               this head unit decodes HEVC (Dec 4): the live encoder uses HEVC from its next start.
 Comma to head unit, to the address the subscription came from:
   b"CU" u8 version(1) u8 flags(bit0 keyframe, bit1 HEVC) u32 frame seq u16 piece index u16 piece count u64 pts_us, payload
 A frame is its pieces' payloads in index order: Annex B H.264 or HEVC exactly as GET /video carries it.
@@ -115,11 +116,12 @@ class Subs:
     self._lock = threading.Lock()
     self.pli = False
     self.reports = []
+    self.hevc_ok = False
 
   def on_datagram(self, data, addr):
     """Handles one datagram from a head unit. Returns 'sub', 'pli' or None (refused or not ours)."""
     kind = data[:4]
-    if kind not in (b"CUS1", b"CUP1", b"CUR1"):
+    if kind not in (b"CUS1", b"CUP1", b"CUR1", b"CUH1"):
       return None
     body = data[4:].decode("utf-8", "replace").strip()
     tok, _, rest = body.partition(" ") if kind == b"CUR1" else (body, "", "")
@@ -128,6 +130,9 @@ class Subs:
     with self._lock:
       new = addr not in self._subs
       self._subs[addr] = self._clock()
+    if kind == b"CUH1":
+      self.hevc_ok = True   # this head unit decodes HEVC: the live encoder switches at its next start (a drive)
+      return "hevc"
     if kind == b"CUR1":
       try:
         lp, lag = (int(v) for v in rest.split()[:2])
@@ -190,6 +195,11 @@ def serve(live, token, stopped, port=PORT, sock=None, paused=lambda: False):
     if subs.pli:
       subs.pli = False
       live.request_keyframe()
+    if subs.hevc_ok:
+      subs.hevc_ok = False
+      want = getattr(live, "want_hevc", None)
+      if want:
+        want()
     while subs.reports:
       lp, lag = subs.reports.pop(0)
       new = rate.report(lp, lag)

@@ -129,6 +129,16 @@ class LiveVideo:
     except Exception:
       pass
 
+  def want_hevc(self):
+    """Dec 4: a head unit that decodes HEVC is watching: the live encoder uses HEVC from its next start (encoderd reads
+    LivestreamCodec when it opens the encoder, at the start of a drive), so the change never cuts a stream in half."""
+    try:
+      p = self._p()
+      if p.get("LivestreamCodec") != "hevc":   # a STRING param comes back as str
+        p.put("LivestreamCodec", "hevc")
+    except Exception:
+      pass
+
   def set_bitrate(self, bps):
     """Dec 4: the UDP sender's adaptive bitrate. encoderd reads the param before every frame."""
     try:

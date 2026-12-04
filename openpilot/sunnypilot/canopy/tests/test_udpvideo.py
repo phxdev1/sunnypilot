@@ -124,3 +124,9 @@ def test_reports_are_parsed():
   s = uv.Subs("t")
   assert s.on_datagram(b"CUR1t 12 180", ("192.168.43.2", 1)) == "report" and s.reports == [(12, 180)]
   assert s.on_datagram(b"CUR1bad 12 180", ("192.168.43.2", 1)) is None
+
+
+def test_a_head_unit_that_decodes_hevc_says_so():
+  s = uv.Subs("t")
+  assert s.on_datagram(b"CUH1t", ("192.168.43.2", 1)) == "hevc" and s.hevc_ok
+  assert uv.Subs("t").on_datagram(b"CUH1x", ("192.168.43.2", 1)) is None
