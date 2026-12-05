@@ -4,6 +4,7 @@ Copyright (c) 2021-, Haibin Wen, sunnypilot, and a number of other contributors.
 This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
+import math
 import time
 
 from openpilot.cereal import custom
@@ -15,7 +16,9 @@ from openpilot.selfdrive.controls.lib.drive_helpers import CONTROL_N
 from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.sunnypilot import PARAMS_UPDATE_PERIOD
 from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP
-from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit import PCM_LONG_REQUIRED_MAX_SET_SPEED, CONFIRM_SPEED_THRESHOLD
+from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit import PCM_LONG_REQUIRED_MAX_SET_SPEED, CONFIRM_SPEED_THRESHOLD, \
+  LIMIT_RAMP_DOWN_ACC, LIMIT_RAMP_DOWN_SLEW, LIMIT_RAMP_UP_SLEW
+from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_resolver import CRUISE_LAG_S
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.common import Mode
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.helpers import compare_cluster_target, set_speed_limit_assist_availability
 
@@ -108,6 +111,7 @@ class SpeedLimitAssist:
     self.plan_target_prev = V_CRUISE_UNSET  # the planner's combined target last frame, in m/s
     self.driver_set_change = False
     self.base_target_conv = 0
+    self.ramped_v: float | None = None  # Canopy smooth limit changes: the target ICBM chases, in m/s
 
     # TODO-SP: SLA's own output_a_target for planner
     # Solution functions mapped to respective states
@@ -188,10 +192,36 @@ class SpeedLimitAssist:
       # 73 mph by itself (drive 17, Dobson Rd, Nov 27).
       if self._speed_limit <= 0. and self.plan_target_prev < target:
         target = self.plan_target_prev
+      if not self.pcm_op_long:
+        target = self._ramp(target)
       return target
 
     # Fallback
+    self.ramped_v = None
     return V_CRUISE_UNSET
+
+  def _ramp(self, target: float) -> float:
+    """Canopy: walk the target ICBM chases toward the limit instead of jumping to it, so the set speed
+    steps 1 mph at a time and ProPILOT never brakes hard for a lower sign."""
+    if self.ramped_v is None or self.ramped_v >= V_CRUISE_UNSET:
+      start = self.v_cruise_cluster if 0. < self.v_cruise_cluster < V_CRUISE_UNSET else self.v_ego
+      self.ramped_v = max(start, 0.)
+    if self.driver_set_change:
+      # His own tap is instant and becomes the offset; never walk the set speed back against it
+      self.ramped_v = self.v_cruise_cluster
+
+    desired = target
+    if self._distance > 0. and target < self.ramped_v:
+      # Lower limit ahead: the slowest set speed that still reaches it at the sign on the gentle curve,
+      # allowing for ProPILOT's lag behind the buttons. Never raise while approaching.
+      d_eff = max(0., self._distance - self.v_ego * CRUISE_LAG_S)
+      envelope = math.sqrt(target ** 2 + 2. * -LIMIT_RAMP_DOWN_ACC * d_eff)
+      desired = min(max(target, envelope), self.ramped_v)
+
+    lo = self.ramped_v - LIMIT_RAMP_DOWN_SLEW * DT_MDL
+    hi = self.ramped_v + LIMIT_RAMP_UP_SLEW * DT_MDL
+    self.ramped_v = min(max(desired, lo), hi)
+    return self.ramped_v
 
   # TODO-SP: SLA's own output_a_target for planner
   def get_a_target_from_control(self) -> float:

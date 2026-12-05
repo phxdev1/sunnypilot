@@ -14,7 +14,7 @@ from openpilot.common.params import Params
 from openpilot.common.realtime import DT_MDL
 from openpilot.common.swaglog import cloudlog
 from openpilot.sunnypilot import PARAMS_UPDATE_PERIOD, get_sanitize_int_param
-from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit import LIMIT_MAX_MAP_DATA_AGE, LIMIT_ADAPT_ACC, \
+from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit import LIMIT_MAX_MAP_DATA_AGE, LIMIT_RAMP_DOWN_ACC, \
   SPEED_LIMIT_LOST_HOLD_S
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.common import Policy, OffsetType
 from openpilot.sunnypilot.canopy.speed_offsets import LearnedSpeedOffsets
@@ -184,9 +184,11 @@ class SpeedLimitResolver:
     self.distance_solutions[SpeedLimitSource.map] = 0.
 
     if 0. < next_speed_limit < self.v_ego:
-      adapt_time = (next_speed_limit - self.v_ego) / LIMIT_ADAPT_ACC
+      # Canopy: hand the lower limit over early enough for the gentle slowing curve the assist walks
+      # down (LIMIT_RAMP_DOWN_ACC), not the old -1 m/s^2 step.
+      adapt_time = (next_speed_limit - self.v_ego) / LIMIT_RAMP_DOWN_ACC
       # ProPILOT follows the cruise buttons a few seconds late, so start that much earlier.
-      adapt_distance = self.v_ego * (adapt_time + CRUISE_LAG_S) + 0.5 * LIMIT_ADAPT_ACC * adapt_time ** 2
+      adapt_distance = self.v_ego * (adapt_time + CRUISE_LAG_S) + 0.5 * LIMIT_RAMP_DOWN_ACC * adapt_time ** 2
 
       if distance_to_speed_limit_ahead <= adapt_distance:
         self.limit_solutions[SpeedLimitSource.map] = next_speed_limit
