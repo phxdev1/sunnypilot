@@ -35,6 +35,10 @@ RED_STOP = 0.8          # standing still inside the window
 GREEN_STOP = 0.7        # standing at the line and the plan opens
 GREEN_ROLL = 0.5        # rolling through at speed (clears a camera-detection bar of 0.5)
 COLOUR_CONF = 0.6       # a lamp read this confident is a detection, not a guess
+# Off until the lamp probe aims at the mapped signal head. Audit Dec 5: the probe read the biggest bright
+# blob in the upper middle of the frame (streetlights read yellow, wet-road reflections, a green street
+# sign); held out it scored 35% against 60% for always saying red. The plan decides the cabin colour.
+USE_COLOUR = False
 
 
 class SignalRead:
@@ -90,7 +94,7 @@ class SignalRead:
     # while the plan is still opening past the line. This is display only, and the read is
     # tested for age, confidence and distance in for_signal, so a red still wins when the
     # colour has nothing to say.
-    ev = signal_color.for_signal(along, COLOUR_CONF)
+    ev = signal_color.for_signal(along, COLOUR_CONF) if USE_COLOUR else None
     if ev is not None:
       self.state, self.conf = ev["state"], float(ev["conf"])
       self._cand, self._cand_since, self._stop_since = None, None, None

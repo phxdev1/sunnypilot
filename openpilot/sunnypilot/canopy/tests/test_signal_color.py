@@ -132,9 +132,21 @@ def test_green_can_suppress_only_when_the_flag_is_on(monkeypatch, tmp_path):
   assert rl.update(Car(), None, CS(), None, 15.0, now=0.0) is False
 
 
+def test_display_ignores_the_lamp_while_it_is_off(monkeypatch, tmp_path):
+  # Dec 5: the probe isn't aimed at the signal head yet, so the plan owns the cabin colour
+  p = fresh(tmp_path, state="green", conf=0.9)
+  monkeypatch.setattr(signal_color, "PATH", p)
+  assert signal_read.USE_COLOUR is False
+  sr = signal_read.SignalRead(signals=FakeSignals(100.0))
+  xs, vs = plan(stop_at=None)
+  out = sr.update(33.4152, -111.7442, 90.0, 0.0, xs, vs, now=0.0)
+  assert out["src"] == "plan"
+
+
 def test_display_prefers_a_confident_lamp(monkeypatch, tmp_path):
   p = fresh(tmp_path, state="green", conf=0.9)
   monkeypatch.setattr(signal_color, "PATH", p)
+  monkeypatch.setattr(signal_read, "USE_COLOUR", True)
   sr = signal_read.SignalRead(signals=FakeSignals(100.0))
   xs, vs = plan(stop_at=None)
   out = sr.update(33.4152, -111.7442, 90.0, 0.0, xs, vs, now=0.0)
