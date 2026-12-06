@@ -7,9 +7,9 @@ tailscale can't reach Forge's tailnet IP), with the token in /data/canopy/forge_
 on Forge) and answers body type, make, model and color, each "unknown" under the 0.8 bar.
 
 The plate is read in a second, separate call only when the lead is close enough for the plate to
-be legible (most often stopped at a light), once per track. It is held in memory for the current
-lead only, shown on the head unit, and dropped the moment the lead changes. It is never written to
-disk, logs or any message on the comma, and Forge never stores it either.
+be legible (most often stopped at a light), once per track. On the comma it is held in memory for
+the current lead only and shown on the head unit; it is never written to disk or logs here. Forge
+keeps the plate log (plate, GPS, time, make/model/color, crop) per Mark, Dec 5.
 
 Everything runs on one worker thread at nice 10 behind hudd, so a slow network never delays a frame.
 """
@@ -125,7 +125,7 @@ class LeadKind:
     self.q: queue.Queue = queue.Queue(maxsize=2)
     self.track = None  # (track key, since)
     self.info: dict = {}
-    self.plate = None  # memory only, current lead only
+    self.plate = None  # current lead's plate for the display (Forge keeps the log)
     self.asked_plate = False
     self.route = None
     self.vipc = None
@@ -214,7 +214,13 @@ class LeadKind:
             continue
           img = jpeg(nv12_crop_rgb(data, stride, uv_off, box), 640)
           del data
-          ans = _post("/plate", img, {})
+          if self.route is None:
+            self.route = route_name()
+          # Mark, Dec 5: plates are logged on Forge with where and when, so send the same context as classify
+          hdr = {"X-Drive": self.route, "X-Lead": str(key)[:40], "X-Lead-M": f"{d:.1f}"}
+          if gps:
+            hdr["X-Where"] = f"{gps[0]:.6f},{gps[1]:.6f}"
+          ans = _post("/plate", img, hdr)
           with self.lock:
             if self.track and self.track[0] == key:  # still the same car ahead
               self.plate = ans.get("plate") or None
@@ -223,9 +229,9 @@ class LeadKind:
           del data
           if self.route is None:
             self.route = route_name()
-          hdr = {"X-Drive": self.route}
+          hdr = {"X-Drive": self.route, "X-Lead": str(key)[:40]}
           if gps:
-            hdr["X-Where"] = f"{gps[0]:.5f},{gps[1]:.5f}"  # used on Forge only to name the road, never stored
+            hdr["X-Where"] = f"{gps[0]:.6f},{gps[1]:.6f}"
           ans = _post("/classify", img, hdr)
           with self.lock:
             if self.track and self.track[0] == key:
