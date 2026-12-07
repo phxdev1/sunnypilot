@@ -1,51 +1,61 @@
 """Canopy: Leaf blind spot, read off the car bus (bus 0).
 
-0x3F0 byte0 bit0 is set whenever either rear side radar warns (20 Hz). Decoded from
-Mark's own drives. Which side is not decoded yet: 0x3F1 byte0 with bits 1-3 clear shows
-up only during right-side warnings, but only for a moment inside each warning, so it can't
-clear a side on its own.
+Two rear corner radars, each with its own 20 Hz status frame (decoded from 54 of Mark's
+drives, Dec 7):
+    0x3F0 = RIGHT radar,  0x3F3 = LEFT radar.
+Same byte0 layout on each frame:
+    bit0      = warning (object in the blind zone, actively alerting)
+    bits 2,3  = object present (set together; also set just before / without the warn bit)
+    bit7      = inDrive heartbeat, not an object (ignored)
+So "object on this side" = byte0 & 0x0D (warn or present).
 
-Until the side is proven, both sides read occupied whenever 0x3F0 warns, and both read
-occupied if 0x3F0 goes quiet (unknown counts as occupied). right_hint is kept for logging.
+Validated against the turn signals over all frames with a single blinker on:
+    0x3F0 present: 3.5% under RIGHT blinker, 0.0% under left  -> right radar
+    0x3F3 present: 2.5% under LEFT  blinker, 0.1% under right -> left radar
+The previous read used only 0x3F0, so it could not tell the sides apart and was blind to
+the ~2.9% of frames that had a left object with no 0x3F0 warn. Each side now reads its own
+radar, so the two are independent and both can be occupied at once.
 
-A side stays occupied for HOLD_NS after 0x3F0 clears. On Nov 25 (route 12, t=1644) the bit
-cleared 0.25 s before a right change began while the car was still there, and Mark had to pull
-back. The mirror light outlasts the bus bit, so the bus read now outlasts it too.
+A side is held occupied for HOLD_NS after its own bus bit clears: on Nov 25 (route 12,
+t=1644) the bit cleared 0.25 s before a right change began while the car was still there,
+and Mark had to pull back. The mirror lamp outlasts the bus bit, so the read does too.
+Unknown (stale, or no frame seen yet) counts as occupied, fail-safe.
 """
-ANY_ADDR = 0x3F0
-RIGHT_HINT_ADDR = 0x3F1
+RIGHT_ADDR = 0x3F0
+LEFT_ADDR = 0x3F3
+OBJ_MASK = 0x0D  # bit0 warn | bits 2,3 present
 STALE_NS = 300_000_000  # six missed 20 Hz frames
-HOLD_NS = 1_500_000_000  # keep a side occupied this long after the warning clears
+HOLD_NS = 1_500_000_000  # keep a side occupied this long after its bit clears
 
 
 class LeafBlindspot:
   def __init__(self):
-    self.any_on = False
-    self.t_any: int | None = None
     self.t_now = 0
-    self.right_hint = False  # seen during the current warning
-    self.t_last_on: int | None = None
+    self._on = {LEFT_ADDR: False, RIGHT_ADDR: False}      # raw bus bit, right now
+    self._t_seen = {LEFT_ADDR: None, RIGHT_ADDR: None}     # last frame seen for this radar
+    self._t_last_on = {LEFT_ADDR: None, RIGHT_ADDR: None}  # last time its bit was set
 
   def update(self, can_list) -> None:
     for nanos, frames in can_list:
       self.t_now = max(self.t_now, nanos)
       for addr, dat, src in frames:
-        if src != 0 or len(dat) < 1:
+        if src != 0 or addr not in self._on or len(dat) < 1:
           continue
-        if addr == ANY_ADDR:
-          self.any_on = bool(dat[0] & 1)
-          self.t_any = nanos
-          if self.any_on:
-            self.t_last_on = nanos
-          if not self.any_on:
-            self.right_hint = False
-        elif addr == RIGHT_HINT_ADDR and self.any_on and dat[0] != 0xEF and (dat[0] & 0x0E) == 0:
-          self.right_hint = True
+        on = bool(dat[0] & OBJ_MASK)
+        self._on[addr] = on
+        self._t_seen[addr] = nanos
+        if on:
+          self._t_last_on[addr] = nanos
+
+  def _occupied(self, addr) -> bool:
+    seen = self._t_seen[addr]
+    if seen is None or self.t_now - seen > STALE_NS:
+      return True  # unknown -> occupied (fail-safe)
+    if self._on[addr]:
+      return True
+    last = self._t_last_on[addr]
+    return last is not None and self.t_now - last < HOLD_NS
 
   def sides(self) -> tuple[bool, bool]:
     """(left_occupied, right_occupied)"""
-    if self.t_any is None or self.t_now - self.t_any > STALE_NS:
-      return True, True
-    held = self.t_last_on is not None and self.t_now - self.t_last_on < HOLD_NS
-    occ = self.any_on or held
-    return occ, occ
+    return self._occupied(LEFT_ADDR), self._occupied(RIGHT_ADDR)
