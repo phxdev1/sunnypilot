@@ -1336,7 +1336,15 @@ def main():
                    daemon=True, name="canopy-udpvideo").start()
   srv = ThreadingHTTPServer(("0.0.0.0", PORT), H)   # every interface; _allowed() keeps non-loopback callers to the token
   srv.daemon_threads = True
-  srv.serve_forever()
+  import signal
+
+  def _term(*_):
+    raise SystemExit(0)
+  signal.signal(signal.SIGTERM, _term)   # Dec 7: the manager's SIGINT already unwinds; SIGTERM must too
+  try:
+    srv.serve_forever()
+  finally:
+    _live_video().shutdown()   # Dec 7: never leave IsLiveStreaming set behind a hudd that is gone
 
 
 if __name__ == "__main__":

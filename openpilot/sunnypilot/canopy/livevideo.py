@@ -110,6 +110,7 @@ class LiveVideo:
     self._lock = threading.Lock()
     self._thread = None
     self._we_started = False
+    self.closed = False        # Dec 7: set by shutdown(); start() is a no-op from then on
     self.frames = 0
     self.err = None
 
@@ -155,6 +156,8 @@ class LiveVideo:
         pass
 
   def start(self):
+    if self.closed:
+      return
     self.hub.touch()
     with self._lock:
       if self._thread is not None:
@@ -185,7 +188,7 @@ class LiveVideo:
       self._stop()
       return
     try:
-      while self.hub.idle_s() <= self._idle_s:
+      while not self.closed and self.hub.idle_s() <= self._idle_s:
         msg = sock.receive(non_blocking=False) if hasattr(sock, "receive") else None
         if msg is None:
           continue
@@ -203,6 +206,13 @@ class LiveVideo:
           self.err = type(e).__name__
     finally:
       self._stop()
+
+  def shutdown(self):
+    """Dec 7: hudd is going away (the car turned off). The manager kills hudd before the idle timer can run, and the
+    param this class set kept camerad, stream_encoderd and webrtcd running all night. Ends the pump, clears what this
+    object set and refuses every later start, so a head unit's last keepalive cannot turn the encoder back on."""
+    self.closed = True
+    self._stop()
 
   def _stop(self):
     with self._lock:

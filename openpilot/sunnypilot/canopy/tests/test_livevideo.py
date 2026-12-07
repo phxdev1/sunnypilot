@@ -173,3 +173,42 @@ def test_the_bitrate_is_set_while_we_stream_and_removed_after():
 def test_pts_is_the_capture_time_on_the_wall_clock():
   # captured 0.25 s ago by the boot clock: the pts is now minus 0.25 s on the wall clock
   assert lv.wall_us(int(99.75e9), boot_now=100.0, wall_now=1_700_000_000.0) == int((1_700_000_000.0 - 0.25) * 1e6)
+
+
+class _QuietSock:
+  def receive(self, non_blocking=False):
+    import time as _t
+    _t.sleep(0.01)
+    return None
+
+
+def test_shutdown_clears_param_and_blocks_restart():
+  p = FakeParams()
+  v = lv.LiveVideo(params=p, sub_factory=_QuietSock)
+  v.start()
+  assert p.get_bool("IsLiveStreaming")
+  t = v._thread
+  v.shutdown()
+  assert not p.get_bool("IsLiveStreaming")
+  t.join(2)
+  assert not t.is_alive()
+  v.start()   # a late keepalive cannot turn it back on
+  assert not p.get_bool("IsLiveStreaming") and v._thread is None
+
+
+def test_shutdown_leaves_someone_elses_stream_alone():
+  p = FakeParams()
+  p.put_bool("IsLiveStreaming", True)   # comma connect started it
+  v = lv.LiveVideo(params=p, sub_factory=_QuietSock)
+  v.start()
+  v.shutdown()
+  assert p.get_bool("IsLiveStreaming")
+
+
+def test_shutdown_twice_is_harmless():
+  p = FakeParams()
+  v = lv.LiveVideo(params=p, sub_factory=_QuietSock)
+  v.shutdown()
+  v.start()
+  v.shutdown()
+  assert not p.get_bool("IsLiveStreaming")
