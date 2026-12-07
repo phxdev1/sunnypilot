@@ -26,6 +26,10 @@ LEFT_ADDR = 0x3F3
 OBJ_MASK = 0x0D  # bit0 warn | bits 2,3 present
 STALE_NS = 300_000_000  # six missed 20 Hz frames
 HOLD_NS = 1_500_000_000  # keep a side occupied this long after its bit clears
+# Dec 7: which radar is which side is disputed. This file's 0x3F0 = right comes from blinker evidence (bsm_confirm5); the
+# lane position evidence of the same day says 0x3F0 = left. A swapped side would call an occupied lane clear, so until one
+# of them is proven a lane change is clear only when BOTH radars are clear. Set True once the sides are settled.
+PER_SIDE = False
 
 
 class LeafBlindspot:
@@ -57,5 +61,8 @@ class LeafBlindspot:
     return last is not None and self.t_now - last < HOLD_NS
 
   def sides(self) -> tuple[bool, bool]:
-    """(left_occupied, right_occupied)"""
-    return self._occupied(LEFT_ADDR), self._occupied(RIGHT_ADDR)
+    """(left_occupied, right_occupied). While PER_SIDE is off, either radar occupies both sides."""
+    left, right = self._occupied(LEFT_ADDR), self._occupied(RIGHT_ADDR)
+    if not PER_SIDE:
+      return (left or right), (left or right)
+    return left, right
