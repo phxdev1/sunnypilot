@@ -71,6 +71,11 @@ def only_offroad(started: bool, params: Params, CP: car.CarParams) -> bool:
 def livestream(started: bool, params: Params, CP: car.CarParams) -> bool:
   return params.get_bool("IsLiveStreaming")
 
+def sentry_watch(started: bool, params: Params, CP: car.CarParams) -> bool:
+  # Canopy Sentry (Dec 7): the camera runs offroad only while canopy/sentry.py says it is watching (a file, not a param:
+  # params_keys.h is compiled)
+  return (not started) and os.path.exists("/data/canopy/sentry/watching")
+
 def use_copyparty(started, params, CP: car.CarParams) -> bool:
   return bool(params.get_bool("EnableCopyparty"))
 
@@ -117,7 +122,7 @@ procs = [
   NativeProcess("stream_encoderd", "openpilot/system/loggerd", ["./encoderd", "--stream"], or_(livestream, notcar)),
   PythonProcess("logmessaged", "openpilot.system.logmessaged", always_run),
 
-  NativeProcess("camerad", "openpilot/system/camerad", ["./camerad"], or_(driverview, livestream), enabled=not WEBCAM),
+  NativeProcess("camerad", "openpilot/system/camerad", ["./camerad"], or_(driverview, or_(livestream, sentry_watch)), enabled=not WEBCAM),
   PythonProcess("webcamerad", "openpilot.system.camerad.webcam.camerad", driverview, enabled=WEBCAM),
   PythonProcess("proclogd", "openpilot.system.proclogd", only_onroad, enabled=platform.system() != "Darwin"),
   PythonProcess("journald", "openpilot.system.journald", only_onroad, platform.system() != "Darwin"),
@@ -190,6 +195,8 @@ procs += [
   PythonProcess("canopy_hudd", "openpilot.sunnypilot.canopy.hudd", only_onroad),
   # Canopy: traffic to Forge goes over the comma's LTE, home Wi-Fi first (Mark, Nov 26)
   PythonProcess("canopy_forge_route", "openpilot.sunnypilot.canopy.forge_route", always_run),
+  # Canopy: Sentry (log-only phase), the 12 V top-ups and home sleep, Dec 7
+  PythonProcess("canopy_sentryd", "openpilot.sunnypilot.canopy.sentry", always_run),
 ]
 
 if os.path.exists("../../sunnypilot/sunnylink/uploader.py"):

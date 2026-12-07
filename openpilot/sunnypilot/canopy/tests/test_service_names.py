@@ -18,7 +18,7 @@ SERVICES = OPENPILOT / "cereal" / "services.py"
 CLIENTS = ("SubMaster", "PubMaster", "sub_sock", "pub_sock")
 
 # the canopy modules that build a client at all: checked so a new one cannot slip past requested_names unnoticed
-SUBSCRIBERS = ("hudd.py", "light_probe.py", "livevideo.py")
+SUBSCRIBERS = ("hudd.py", "light_probe.py", "livevideo.py", "sentry.py")
 CALIBRATION_SUBSCRIBERS = ("hudd.py", "light_probe.py")   # livevideo reads only the encoder's stream
 
 
