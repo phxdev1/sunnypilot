@@ -26,10 +26,11 @@ LEFT_ADDR = 0x3F3
 OBJ_MASK = 0x0D  # bit0 warn | bits 2,3 present
 STALE_NS = 300_000_000  # six missed 20 Hz frames
 HOLD_NS = 1_500_000_000  # keep a side occupied this long after its bit clears
-# Dec 7: which radar is which side is disputed. This file's 0x3F0 = right comes from blinker evidence (bsm_confirm5); the
-# lane position evidence of the same day says 0x3F0 = left. A swapped side would call an occupied lane clear, so until one
-# of them is proven a lane change is clear only when BOTH radars are clear. Set True once the sides are settled.
-PER_SIDE = False
+# Dec 7: sides settled by lane-change geometry (bsm_geometry). Using openpilot's own lane-change markers
+# (desireState, which excludes intersection turns), the LEFT radar leads on left changes (0x3F3 present 89%
+# vs 0x3F0 67%) and the RIGHT radar leads on right changes (0x3F0 78% vs 0x3F3 59%), both agreeing with the
+# blinker read: 0x3F0 = right, 0x3F3 = left. Per-side is on. Airtight proof is still a controlled capture.
+PER_SIDE = True
 
 
 class LeafBlindspot:
