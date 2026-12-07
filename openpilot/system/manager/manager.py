@@ -137,6 +137,14 @@ def manager_thread() -> None:
   started_prev = False
   ignition_prev = False
 
+  # Canopy (Dec 7): the live video encoder never outlives the drive (canopy/stream_guard.py)
+  try:
+    from openpilot.sunnypilot.canopy.stream_guard import StreamGuard
+    stream_guard = StreamGuard(params)
+  except Exception:
+    cloudlog.exception("canopy.stream_guard.init")
+    stream_guard = None
+
   while True:
     sm.update(1000)
 
@@ -159,6 +167,13 @@ def manager_thread() -> None:
     ignition_prev = ignition
 
     ensure_running(managed_processes.values(), started, params=params, CP=sm['carParams'], not_run=ignore)
+
+    if stream_guard is not None:
+      try:
+        if stream_guard.tick(started):
+          cloudlog.event("canopy.stream_guard.cleared")
+      except Exception:
+        cloudlog.exception("canopy.stream_guard.tick")   # a Canopy bug never takes the manager down
 
     running = ' '.join("{}{}\u001b[0m".format("\u001b[32m" if p.proc.is_alive() else "\u001b[31m", p.name)
                        for p in managed_processes.values() if p.proc)
