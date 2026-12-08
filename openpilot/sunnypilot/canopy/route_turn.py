@@ -16,6 +16,11 @@ ramp: from max(150 m, 6 s) out until 30 m past, any speed. The opposite blinker,
 against the lean past the car's steeringPressed threshold, drops it for the rest of that step. A
 same-side blinker leaves the lane turn in charge, and a lane change in progress always wins.
 
+Lead-in: from LEAD_IN_M out to that window, when the step's lane text names a side ("use the left 2
+lanes") and blinker_intent's lane count says the car is surely not in one of those lanes, keepLeft /
+keepRight toward them, any speed. Intent only: it never starts a lane change. No lane text, "any lane",
+or an unsure count: nothing. Cancelled as above, and the cancel goes on that step's pass as an override.
+
 Each spot learns from how he drives it (route_turn_learn): from its second pass the lead is where
 his own turn-in began and the release where he straightened out, and a side he took on 2 of his last 3
 passes against the route's wins there. A spot is never skipped; the log names learned or computed.
@@ -45,6 +50,10 @@ try:
   from openpilot.sunnypilot.canopy.banner import BANNER_DIR
 except Exception:
   BANNER_DIR = "/dev/shm/canopy"
+try:
+  from openpilot.sunnypilot.canopy.nav_desire import parse_lane, LANE_CONF_MIN
+except Exception:
+  parse_lane, LANE_CONF_MIN = None, 0.5
 from openpilot.sunnypilot.canopy import route_turn_learn as learn
 
 FEATURE = "route_turn"
@@ -63,6 +72,7 @@ SHARP_M = 30.             # heading change: route bearing this far before the po
 BEND_DEG = 25.            # a turn under this is a road bend the model follows already
 TURN_MAX_MS = 30. * MS_PER_MPH
 KEEP_FROM_M, KEEP_FROM_S, KEEP_PAST_M = 150., 6.0, 30.
+LEAD_IN_M = 250.          # lane lead-in: from here to the maneuver's own window
 
 # slugs that are no maneuver of their own: look past them to the next one
 PASS_SLUGS = {"straight", "depart", "continue", "name-change", "merge"}
@@ -99,6 +109,17 @@ def desire_for_slug(slug):
   return None
 
 
+def lane_wish(text):
+  """('left' | 'right', lanes from that edge) the step's lane text asks for, else (None, None).
+  The first side named wins ("use the left 2 lanes to turn right" is left); "any lane" is none."""
+  if parse_lane is None:
+    return None, None
+  side, k = parse_lane(text)
+  if side not in ("left", "right"):
+    return None, None
+  return side, k or 1
+
+
 def _off(base_dir):
   if settings_store is None:
     return False
@@ -125,8 +146,11 @@ def live(path=None, wall=None):
 class RouteTurn:
   """Runs in DesireHelper.update (modeld) every model frame."""
 
-  def __init__(self, path=NAV_PATH, base_dir=None, learned_path=None, passes_path=None, live_path=None):
+  def __init__(self, path=NAV_PATH, base_dir=None, learned_path=None, passes_path=None, live_path=None,
+               lanes=None):
     self.path = path
+    self.lanes = lanes         # side -> (lanes to that road edge, confidence): blinker_intent.lanes_now
+    self._lead_override = None  # ((rid, step), why) a lead-in cancel, for that step's pass
     self.live_path = live_path or LIVE_PATH
     self._live_t = -1e9
     self._live_out = None
@@ -331,8 +355,12 @@ class RouteTurn:
                passes=int(spot.get("n", 0)) if spot else 0)
     if sharp is not None:
       ctx.update(sharp=round(sharp))
+    lead = False
     if dist > reach:
-      return None, "far", ctx
+      desire = self._lead_in(step, dist, ctx) if "route_desire" not in ctx else None
+      if desire is None:
+        return None, "far", ctx
+      lead, turn, sharp = True, False, None
     if sharp is not None and sharp < BEND_DEG:
       return None, "bend", ctx
     if turn and v_ego >= TURN_MAX_MS:
@@ -348,10 +376,33 @@ class RouteTurn:
     against = cs.steeringPressed and ((cs.steeringTorque < 0) if left else (cs.steeringTorque > 0))
     if opposite or against:
       self._cancelled = key
-      return None, "opposite_blinker" if opposite else "torque_against", ctx
+      why = "opposite_blinker" if opposite else "torque_against"
+      if lead:
+        self._lead_override = (key, why)
+      return None, why, ctx
     if same:
       return None, "blinker", ctx
     return desire, None, ctx
+
+  def _lead_in(self, step, dist, ctx):
+    """keepLeft / keepRight toward the lanes the step's text wants, inside LEAD_IN_M, while the car is
+    surely in none of them; else None."""
+    if dist > LEAD_IN_M or self.lanes is None:
+      return None
+    side, k = lane_wish(step.get("lane"))
+    if side is None:
+      return None
+    n, conf = self.lanes(side)
+    ctx.update(lane_side=side, lane_want=k, lane_n=n, lane_conf=round(conf or 0., 2))
+    if n is None or conf is None or conf < LANE_CONF_MIN:
+      ctx.update(lead_in="unsure")
+      return None
+    if n < k:
+      ctx.update(lead_in="in_lane")
+      return None
+    desire = "keepLeft" if side == "left" else "keepRight"
+    ctx.update(lead_in="lean", desire=desire)
+    return desire
 
   def _observe(self, cs, gps, v_ego, along, wall, curvature):
     """Feed the open pass, close it into the log, the bus and the book, and open the next. Never raises."""
@@ -376,6 +427,8 @@ class RouteTurn:
         left = learn.side_of(p.intent) == "left"
         opposite = cs.rightBlinker if left else cs.leftBlinker
         against = pressed and ((torque < 0) if left else (torque > 0))
+        if self._lead_override is not None and self._lead_override[0] == p.id:
+          p.overrides.add(self._lead_override[1])
         done = p.feed(math.hypot(px - cx, py - cy), ahead, heading, turn_in, against, opposite,
                       self._last is not None, engaged)
         if done == "closed":

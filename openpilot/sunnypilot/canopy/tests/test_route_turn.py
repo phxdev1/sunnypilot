@@ -281,3 +281,78 @@ def test_live_arrow_keep_and_off(tmp_path, logged):
   d.now += 2.
   assert d.at(410.) is None and d.rt.why == "off"
   assert route_turn.live(wall=WALL) is None
+
+
+def lanes_stub(n, conf=0.9):
+  """blinker_intent.lanes_now stand-in: the same lane count and confidence on either side."""
+  return lambda side: (n, conf)
+
+
+def lane_rt(tmp_path, lane, lanes, slug="turn-right"):
+  path = write_nav(tmp_path / "nav.json", slug=slug)
+  d = json.loads(path.read_text())
+  d["steps"][1]["lane"] = lane
+  path.write_text(json.dumps(d))
+  return RouteTurn(path=str(path), base_dir=str(tmp_path), lanes=lanes)
+
+
+@pytest.mark.parametrize("text,want", [("Use the left 2 lanes to turn left", ("left", 2)),
+                                       ("use the right lane", ("right", 1)),
+                                       ("Use the right three lanes", ("right", 3)),
+                                       ("use the left 2 lanes to turn right", ("left", 2)),  # first side named
+                                       ("use the left lanes", ("left", 1)),
+                                       ("Use any lane", (None, None)),
+                                       ("use the middle lane", (None, None)),
+                                       ("", (None, None)), (None, (None, None))])
+def test_lane_text_parsing(text, want):
+  assert route_turn.lane_wish(text) == want
+
+
+def test_lead_in_leans_toward_the_turn_lane(tmp_path, logged):
+  d = Drive(lane_rt(tmp_path, "use the right 2 lanes", lanes_stub(2)))
+  assert d.at(240.) is None and d.rt.why == "far"            # beyond 250 m
+  assert d.at(260.) == "keepRight"
+  assert d.at(470.) == "keepRight"                            # up to the turn's own window
+  assert d.at(474.) == "turnRight"
+
+
+def test_lead_in_any_speed_and_left(tmp_path, logged):
+  d = Drive(lane_rt(tmp_path, "use the left lane", lanes_stub(1), slug="turn-left"))
+  assert d.at(300., v=25.) == "keepLeft"
+  assert logged[-1][0][1] == "keepLeft" and logged[-1][0][3]["lead_in"] == "lean"
+
+
+def test_lead_in_none_when_in_a_wanted_lane(tmp_path, logged):
+  d = Drive(lane_rt(tmp_path, "use the right 2 lanes", lanes_stub(1)))
+  assert d.at(300.) is None and d.rt.why == "far"
+  assert d.at(474.) == "turnRight"
+
+
+@pytest.mark.parametrize("lanes", [lanes_stub(None, 0.), lanes_stub(3, 0.3), lanes_stub(3, None), None])
+def test_lead_in_none_when_lane_count_unsure(tmp_path, logged, lanes):
+  d = Drive(lane_rt(tmp_path, "use the right lane", lanes))
+  assert d.at(300.) is None and d.rt.why == "far"
+
+
+@pytest.mark.parametrize("text", ["", "use any lane"])
+def test_lead_in_none_without_lane_side(tmp_path, logged, text):
+  d = Drive(lane_rt(tmp_path, text, lanes_stub(3)))
+  assert d.at(300.) is None and d.rt.why == "far"
+
+
+@pytest.mark.parametrize("car,why", [(cs(left=True), "opposite_blinker"), (cs(pressed=True, torque=1.), "torque_against")])
+def test_lead_in_cancel_counts_as_override(tmp_path, logged, car, why):
+  d = Drive(lane_rt(tmp_path, "use the right 2 lanes", lanes_stub(2)))
+  assert d.at(260.) == "keepRight"
+  assert d.at(261., car=car) is None and d.rt.why == why
+  assert d.at(262.) is None and d.rt.why == "cancelled"
+  d.at(320.)                                                  # the step's pass opens at 200 m
+  assert d.at(321.) is None and why in d.rt._pass.overrides
+  assert d.at(474.) is None and d.rt.why == "cancelled"     # the turn at that step too
+
+
+def test_lead_in_same_blinker_and_lane_change(tmp_path, logged):
+  d = Drive(lane_rt(tmp_path, "use the right lane", lanes_stub(2)))
+  assert d.at(300., car=cs(right=True)) is None and d.rt.why == "blinker"
+  assert d.at(301., changing=True) is None and d.rt.why == "lane_change"
+  assert d.at(302.) == "keepRight"

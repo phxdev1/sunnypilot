@@ -116,6 +116,8 @@ class DesireHelper:
       self.blinker_intent = BlinkerIntent()
     except Exception:
       self.blinker_intent = None
+    if self.route_turn is not None and self.blinker_intent is not None:
+      self.route_turn.lanes = self.blinker_intent.lanes_now  # Canopy: route_turn's lane lead-in
     self._intent_go = False        # Canopy: blinker_intent said lane change, gate live: no nudge needed
     self._intent_frames = 0        # Canopy: model frames in preLaneChange under this blinker, for the intent delay
 
