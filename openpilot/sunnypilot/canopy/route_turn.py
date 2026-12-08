@@ -9,7 +9,9 @@ lane turn would (turnLeft / turnRight), or keepLeft / keepRight before a keep, f
 model's planned path bends that way with no blinker. Not a lane change and not a steer of its own:
 the wheel still follows the model.
 
-Turns: from max(30 m, 3 s at v_ego) out until 15 m past the point, below 30 mph only. Keep, fork,
+Turns: from max(20 m, lead at v_ego) out until 15 m past the point, below 30 mph only. The lead is
+1.5 s plus 2 s per 90 deg the route turns (bearing 30 m before the point vs 30 m after), 1.5 to 4.5 s;
+under 25 deg it is a bend the model follows already and gets no turn desire. Keep, fork,
 ramp: from max(150 m, 6 s) out until 30 m past, any speed. The opposite blinker, or his torque
 against the lean past the car's steeringPressed threshold, drops it for the rest of that step. A
 same-side blinker leaves the lane turn in charge, and a lane change in progress always wins.
@@ -25,6 +27,7 @@ stat'ed at most once a second and nav.json is reloaded only when its mtime chang
 While the output is not none, the comma screen's arrow reads it and the feet to the maneuver from
 route_turn_live.json on tmpfs (LIVE_HZ, once more when it goes back to none). No coordinates.
 """
+import bisect
 import json
 import math
 import os
@@ -53,7 +56,11 @@ MATCH_DEG = 45.
 STOPPED_MS = 1.0          # below this the GPS bearing wanders: keep the last match
 MS_PER_MPH = 0.44704
 
-TURN_FROM_M, TURN_FROM_S, TURN_PAST_M = 30., 3.0, 15.
+# turn lead: clamp(LEAD_BASE_S + LEAD_PER_90_S * heading change / 90, LEAD_MIN_S, LEAD_MAX_S) at v_ego
+LEAD_BASE_S, LEAD_PER_90_S, LEAD_MIN_S, LEAD_MAX_S = 1.5, 2.0, 1.5, 4.5
+TURN_FROM_M, TURN_PAST_M = 20., 15.
+SHARP_M = 30.             # heading change: route bearing this far before the point vs this far after
+BEND_DEG = 25.            # a turn under this is a road bend the model follows already
 TURN_MAX_MS = 30. * MS_PER_MPH
 KEEP_FROM_M, KEEP_FROM_S, KEEP_PAST_M = 150., 6.0, 30.
 
@@ -71,6 +78,12 @@ ARROWS = ("turnLeft", "turnRight", "keepLeft", "keepRight")
 
 def _angle_diff(a, b):
   return abs((a - b + 180.0) % 360.0 - 180.0)
+
+
+def turn_lead_s(sharp):
+  """Seconds of lead before a turn the route bends `sharp` degrees at; a 90 deg turn when unmeasured."""
+  sharp = 90. if sharp is None else sharp
+  return min(max(LEAD_BASE_S + LEAD_PER_90_S * sharp / 90., LEAD_MIN_S), LEAD_MAX_S)
 
 
 def desire_for_slug(slug):
@@ -182,6 +195,23 @@ class RouteTurn:
       self.cum.append(self.cum[-1] + math.hypot(bx - ax, by - ay))
       self.brg.append(math.degrees(math.atan2(bx - ax, by - ay)) % 360.)
 
+  def _at(self, m):
+    """(x, y) on the route m metres along it, held to its ends."""
+    m = min(max(m, 0.), self.cum[-1])
+    k = min(max(bisect.bisect_right(self.cum, m) - 1, 0), len(self.cum) - 2)
+    seg = self.cum[k + 1] - self.cum[k]
+    t = (m - self.cum[k]) / seg if seg > 0. else 0.
+    (ax, ay), (bx, by) = self.xy[k], self.xy[k + 1]
+    return ax + t * (bx - ax), ay + t * (by - ay)
+
+  def _heading_change(self, i):
+    """Degrees the route turns at point i: its bearing over SHARP_M in vs SHARP_M out.
+    None at a route end, where one side has no length to measure."""
+    (ax, ay), (bx, by), (cx, cy) = self._at(self.cum[i] - SHARP_M), self.xy[i], self._at(self.cum[i] + SHARP_M)
+    if math.hypot(bx - ax, by - ay) < 1. or math.hypot(cx - bx, cy - by) < 1.:
+      return None
+    return _angle_diff(math.degrees(math.atan2(bx - ax, by - ay)), math.degrees(math.atan2(cx - bx, cy - by)))
+
   def _proj(self, lat, lon):
     return (lon * self._m_lon, (lat - self._lat0) * M_PER_DEG_LAT)
 
@@ -292,14 +322,19 @@ class RouteTurn:
       ctx.update(route_desire=desire, desire=learn.with_side(desire, side))
       desire = ctx["desire"]
     turn = desire.startswith("turn")
-    reach = max(TURN_FROM_M, TURN_FROM_S * v_ego) if turn else max(KEEP_FROM_M, KEEP_FROM_S * v_ego)
+    sharp = self._heading_change(step["i"]) if turn else None
+    reach = max(TURN_FROM_M, turn_lead_s(sharp) * v_ego) if turn else max(KEEP_FROM_M, KEEP_FROM_S * v_ego)
     onset = learn.learned_onset(spot)
     reach = onset if onset is not None else reach
     ctx.update(direction="learned" if "route_desire" in ctx else "computed",
                timing="learned" if onset is not None or learn.learned_release(spot) is not None else "computed",
                passes=int(spot.get("n", 0)) if spot else 0)
+    if sharp is not None:
+      ctx.update(sharp=round(sharp))
     if dist > reach:
       return None, "far", ctx
+    if sharp is not None and sharp < BEND_DEG:
+      return None, "bend", ctx
     if turn and v_ego >= TURN_MAX_MS:
       return None, "too_fast", ctx
     if lane_changing:

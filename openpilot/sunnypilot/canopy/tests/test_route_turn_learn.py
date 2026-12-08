@@ -39,7 +39,7 @@ class Car:
 
   def step(self, north, east=0., heading=0., car=None, curv=0.):
     self.now += 0.05
-    return self.rt.update(car or cs(), (*ll(north, east), heading), 5., False, now=self.now, wall=self.wall,
+    return self.rt.update(car or cs(), (*ll(north, east), heading), 8., False, now=self.now, wall=self.wall,
                           curvature=curv)
 
   def drive(self, went="right", onset=40., release=20., fight_at=None):

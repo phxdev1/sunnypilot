@@ -55,7 +55,7 @@ class Drive:
   def __init__(self, rt):
     self.rt, self.now = rt, 0.
 
-  def at(self, north, v=5., heading=0., east=0., car=None, changing=False):
+  def at(self, north, v=8., heading=0., east=0., car=None, changing=False):
     self.now += 0.05
     return self.rt.update(car or cs(), (*ll(north, east), heading), v, changing, now=self.now, wall=WALL)
 
@@ -70,18 +70,59 @@ def test_slug_mapping():
     assert desire_for_slug(slug) == want, slug
 
 
+def write_bend(path, deg, slug="turn-right"):
+  """500 m north in 10 m steps, the maneuver at index 50, then 300 m on a bearing of deg."""
+  s, c = math.sin(math.radians(deg)), math.cos(math.radians(deg))
+  p = [ll(10. * k) for k in range(51)] + [ll(500. + 10. * k * c, 10. * k * s) for k in range(1, 31)]
+  return write_nav(path, slug=slug, p=p)
+
+
 def test_on_route_turn_window_by_distance(rt):
   d = Drive(rt)
   assert d.at(400.) is None and rt.why == "far"
-  assert d.at(469.) is None and rt.why == "far"
-  assert d.at(471.) == "turnRight"
+  assert d.at(470.) is None and rt.why == "far"   # 90 deg: 3.5 s at 8 m/s is 28 m
+  assert d.at(474.) == "turnRight"
   assert d.at(499.) == "turnRight"
 
 
-def test_turn_reach_grows_with_speed(rt):
+@pytest.mark.parametrize("v,far,near", [(5., 479., 481.),    # 3.5 s at 5 m/s is 17.5 m: the 20 m floor
+                                        (12., 457., 459.)])  # 3.5 s at 12 m/s is 42 m
+def test_turn_reach_grows_with_speed(rt, v, far, near):
   d = Drive(rt)
-  assert d.at(462., v=12.) is None          # 3 s at 12 m/s is 36 m
-  assert d.at(465., v=12.) == "turnRight"
+  assert d.at(far, v=v) is None and rt.why == "far"
+  assert d.at(near, v=v) == "turnRight"
+
+
+@pytest.mark.parametrize("deg,far,near", [(90., 464., 466.),    # 3.5 s at 10 m/s: 35 m
+                                          (45., 474., 476.),    # 2.5 s: 25 m
+                                          (150., 454., 456.)])  # 4.83 s held to 4.5 s: 45 m
+def test_turn_reach_grows_with_sharpness(tmp_path, logged, deg, far, near):
+  d = Drive(RouteTurn(path=str(write_bend(tmp_path / "nav.json", deg)), base_dir=str(tmp_path)))
+  assert d.at(far, v=10.) is None and d.rt.why == "far"
+  assert d.at(near, v=10.) == "turnRight"
+
+
+def test_slight_bend_gets_no_turn_desire(tmp_path, logged):
+  d = Drive(RouteTurn(path=str(write_bend(tmp_path / "nav.json", 20., slug="turn-slight-right")),
+                      base_dir=str(tmp_path)))
+  assert d.at(490.) is None and d.rt.why == "bend"
+  assert d.at(498.) is None and d.rt.why == "bend"
+  d = Drive(RouteTurn(path=str(write_bend(tmp_path / "nav2.json", 30., slug="turn-slight-right")),
+                      base_dir=str(tmp_path)))
+  assert d.at(490.) == "turnRight"
+
+
+def test_keep_ignores_sharpness(tmp_path, logged):
+  d = Drive(RouteTurn(path=str(write_bend(tmp_path / "nav.json", 10., slug="fork-right")), base_dir=str(tmp_path)))
+  assert d.at(400.) == "keepRight"
+
+
+def test_turn_lead_clamp_edges():
+  assert route_turn.turn_lead_s(0.) == 1.5
+  assert route_turn.turn_lead_s(90.) == 3.5
+  assert route_turn.turn_lead_s(135.) == 4.5
+  assert route_turn.turn_lead_s(180.) == 4.5
+  assert route_turn.turn_lead_s(None) == 3.5   # unmeasured at a route end: as a 90 deg turn
 
 
 def test_turn_only_below_30_mph(rt):
@@ -151,8 +192,8 @@ def test_lane_change_in_progress_wins(rt):
 
 def test_stopped_keeps_the_last_match(rt):
   d = Drive(rt)
-  assert d.at(480.) == "turnRight"
-  assert d.at(480., v=0., heading=250.) == "turnRight"  # bearing wanders at a stop
+  assert d.at(485.) == "turnRight"
+  assert d.at(485., v=0., heading=250.) == "turnRight"  # bearing wanders at a stop
 
 
 def test_setting_off(tmp_path, logged):
@@ -203,7 +244,7 @@ def test_logs_each_change_of_output(rt, logged):
   assert [a[1] for a, _ in logged] == ["turnRight", "none"]
   ctx = logged[1][0][3]
   assert ctx["rid"] == "r1" and ctx["step"] == 1 and ctx["slug"] == "turn-right"
-  assert ctx["desire"] == "turnRight" and ctx["why"] == "opposite_blinker" and ctx["v"] == 5.0 and ctx["dist"] == 18.0
+  assert ctx["desire"] == "turnRight" and ctx["why"] == "opposite_blinker" and ctx["v"] == 8.0 and ctx["dist"] == 18.0
 
 
 def test_live_arrow_follows_the_output(rt, tmp_path):
