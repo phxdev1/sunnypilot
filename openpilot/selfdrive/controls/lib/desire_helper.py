@@ -7,6 +7,7 @@ from openpilot.sunnypilot.selfdrive.controls.lib.lane_turn_desire import LaneTur
 from openpilot.sunnypilot.canopy.voice_merge import VoiceMerge
 from openpilot.sunnypilot.canopy.blinker_intent import BlinkerIntent
 from openpilot.sunnypilot.canopy import params_file
+from openpilot.sunnypilot.canopy.route_turn import RouteTurn
 
 LaneChangeState = log.LaneChangeState
 LaneChangeDirection = log.LaneChangeDirection
@@ -41,6 +42,12 @@ TURN_DESIRES = {
   TurnDirection.none: log.Desire.none,
   TurnDirection.turnLeft: log.Desire.turnLeft,
   TurnDirection.turnRight: log.Desire.turnRight,
+}
+ROUTE_DESIRES = {  # Canopy: route_turn's lean, used only when the lane turn is none and no change is under way
+  "turnLeft": TURN_DESIRES[TurnDirection.turnLeft],
+  "turnRight": TURN_DESIRES[TurnDirection.turnRight],
+  "keepLeft": log.Desire.keepLeft,
+  "keepRight": log.Desire.keepRight,
 }
 
 BLINKER_HOLD_FRAMES = int(0.5 / DT_MDL)  # Canopy: hold each side 0.5 s past its last lit frame
@@ -92,6 +99,10 @@ class DesireHelper:
     self.alc = AutoLaneChangeController(self)
     self.lane_turn_controller = LaneTurnController(self)
     self.lane_turn_direction = TurnDirection.none
+    try:
+      self.route_turn = RouteTurn()
+    except Exception:
+      self.route_turn = None
     self.enable_bsm = False  # set from has_bsm(CP) by modeld
     self.hold_side = ""      # Canopy: "right" while a held right blinker may keep going
     self._hold_read = 0
@@ -294,6 +305,10 @@ class DesireHelper:
     self.prev_one_blinker = one_blinker and lateral_active
     self._prev_held = (bool(carstate.leftBlinker), bool(carstate.rightBlinker))
 
+    route = None
+    if self.route_turn is not None:
+      changing = self.lane_change_state in (LaneChangeState.laneChangeStarting, LaneChangeState.laneChangeFinishing)
+      route = self.route_turn.update(carstate, gps, v_ego, changing)
     if self.lane_turn_direction != TurnDirection.none:
       self.desire = TURN_DESIRES[self.lane_turn_direction]
     else:
@@ -303,5 +318,7 @@ class DesireHelper:
           self.desire = log.Desire.laneChangeLeft
         elif self.lane_change_direction == LaneChangeDirection.right:
           self.desire = log.Desire.laneChangeRight
+      elif route is not None:
+        self.desire = ROUTE_DESIRES[route]
 
     self.alc.update_state()

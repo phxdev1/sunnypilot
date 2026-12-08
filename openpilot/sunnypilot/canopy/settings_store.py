@@ -169,6 +169,15 @@ FLAGS = (
     default_on=False,
     control=True,
   ),
+  FlagSwitch(
+    key="route_turn",
+    title="route turn",
+    description="Leans the model toward the turn, keep or fork Zia's route takes next, with no blinker.",
+    filename="route_turn_off",
+    on_when_present=False,
+    default_on=True,
+    control=True,
+  ),
 )
 
 _BY_KEY = {f.key: f for f in FLAGS}

@@ -31,6 +31,7 @@ On/off flag files in /data/canopy (no file = default):
 - lookahead_off: Look Ahead on the comma. Default on.
 - leadkind_off: lead classifier. Default on.
 - parking_release_on: parking steering release (garage). Default off; currently ON on the comma.
+- route_turn_off: route turn, the route's next turn/keep/fork leans the model's desire (Dec 8). Default on; control.
 Values:
 - assist_level: assist strength 1-5 (1 = stock 1.0 Nm, 5 = 2.0 Nm, under 20 mph). Default 1.
 - gates.json "params": lane change auto 50 mph / nudge 25 / lane turn max 19, voice merge delay 1.5 s

@@ -1,0 +1,198 @@
+import json
+import math
+import os
+from types import SimpleNamespace
+
+import pytest
+
+from openpilot.sunnypilot.canopy import route_turn
+from openpilot.sunnypilot.canopy.route_turn import RouteTurn, desire_for_slug
+
+LAT0, LON0 = 33.4, -111.8
+M_LON = route_turn.M_PER_DEG_LAT * math.cos(math.radians(LAT0))
+WALL = 1_800_000_000.
+
+
+def ll(north, east=0.):
+  return [LAT0 + north / route_turn.M_PER_DEG_LAT, LON0 + east / M_LON]
+
+
+def write_nav(path, slug="turn-right", **kw):
+  """500 m north in 10 m steps, the maneuver at index 50, then 300 m east."""
+  p = [ll(10. * k) for k in range(51)] + [ll(500., 10. * k) for k in range(1, 31)]
+  d = {"v": 1, "asof": WALL - 60, "active": True, "rid": "r1", "p": p,
+       "steps": [{"i": 0, "a": "depart"}, {"i": 50, "a": slug, "t": "", "lane": ""}]}
+  d.update(kw)
+  path.write_text(json.dumps(d))
+  return path
+
+
+def cs(left=False, right=False, pressed=False, torque=0.):
+  return SimpleNamespace(leftBlinker=left, rightBlinker=right, steeringPressed=pressed, steeringTorque=torque)
+
+
+@pytest.fixture
+def logged(monkeypatch):
+  out = []
+  monkeypatch.setattr(route_turn, "_log_decision", lambda *a, **k: out.append((a, k)))
+  return out
+
+
+@pytest.fixture
+def rt(tmp_path, logged):
+  return RouteTurn(path=str(write_nav(tmp_path / "nav.json")), base_dir=str(tmp_path))
+
+
+class Drive:
+  def __init__(self, rt):
+    self.rt, self.now = rt, 0.
+
+  def at(self, north, v=5., heading=0., east=0., car=None, changing=False):
+    self.now += 0.05
+    return self.rt.update(car or cs(), (*ll(north, east), heading), v, changing, now=self.now, wall=WALL)
+
+
+def test_slug_mapping():
+  for slug, want in [("turn-left", "turnLeft"), ("turn-right", "turnRight"),
+                     ("turn-slight-left", "turnLeft"), ("turn-sharp-right", "turnRight"),
+                     ("keep-left", "keepLeft"), ("keep-right", "keepRight"), ("fork-left", "keepLeft"),
+                     ("fork-right", "keepRight"), ("ramp-left", "keepLeft"), ("ramp-right", "keepRight"),
+                     ("uturn-left", None), ("uturn-right", None), ("roundabout-right", None),
+                     ("merge", None), ("straight", None), ("arrive", None), ("", None), (None, None)]:
+    assert desire_for_slug(slug) == want, slug
+
+
+def test_on_route_turn_window_by_distance(rt):
+  d = Drive(rt)
+  assert d.at(400.) is None and rt.why == "far"
+  assert d.at(469.) is None and rt.why == "far"
+  assert d.at(471.) == "turnRight"
+  assert d.at(499.) == "turnRight"
+
+
+def test_turn_reach_grows_with_speed(rt):
+  d = Drive(rt)
+  assert d.at(462., v=12.) is None          # 3 s at 12 m/s is 36 m
+  assert d.at(465., v=12.) == "turnRight"
+
+
+def test_turn_only_below_30_mph(rt):
+  d = Drive(rt)
+  assert d.at(480., v=13.3) == "turnRight"  # 29.8 mph
+  assert d.at(481., v=13.5) is None and rt.why == "too_fast"
+
+
+def test_past_the_point_release(rt):
+  d = Drive(rt)
+  assert d.at(495.) == "turnRight"
+  assert d.at(500., heading=90., east=10.) == "turnRight"
+  assert d.at(500., heading=90., east=16.) is None and rt.why == "no_step"
+
+
+def test_off_route_and_wrong_heading(rt):
+  d = Drive(rt)
+  assert d.at(480., east=60.) is None and rt.why == "off_route"
+  assert d.at(480., heading=180.) is None and rt.why == "off_route"
+  assert d.at(480., heading=40.) == "turnRight"
+
+
+def test_keep_window_any_speed(tmp_path, logged):
+  d = Drive(RouteTurn(path=str(write_nav(tmp_path / "nav.json", slug="keep-left")), base_dir=str(tmp_path)))
+  assert d.at(340., v=25.) is None          # 160 m out, past the 150 m reach at 25 m/s
+  assert d.at(345., v=30.) == "keepLeft"    # 180 m reach at 30 m/s (67 mph)
+  assert d.at(360., v=5.) == "keepLeft"     # 150 m floor
+  assert d.at(500., heading=90., east=29.) == "keepLeft"
+  assert d.at(500., heading=90., east=31.) is None
+
+
+def test_uturn_gives_none(tmp_path, logged):
+  d = Drive(RouteTurn(path=str(write_nav(tmp_path / "nav.json", slug="uturn-left")), base_dir=str(tmp_path)))
+  assert d.at(490.) is None and d.rt.why == "slug"
+
+
+def test_opposite_blinker_cancels_that_step_only(rt):
+  d = Drive(rt)
+  assert d.at(480.) == "turnRight"
+  assert d.at(481., car=cs(left=True)) is None and rt.why == "opposite_blinker"
+  assert d.at(482.) is None and rt.why == "cancelled"
+  # the next step of the route is not cancelled
+  rt.steps.append({"i": 80, "a": "turn-left"})
+  assert d.at(500., heading=90., east=20.) is None
+  assert d.at(500., heading=90., east=280.) == "turnLeft"
+
+
+def test_driver_torque_against_cancels(rt):
+  d = Drive(rt)
+  assert d.at(480., car=cs(pressed=True, torque=-1.)) == "turnRight"  # with the turn: stays
+  assert d.at(481., car=cs(pressed=False, torque=1.)) == "turnRight"  # under the override threshold
+  assert d.at(482., car=cs(pressed=True, torque=1.)) is None and rt.why == "torque_against"
+  assert d.at(483.) is None and rt.why == "cancelled"
+
+
+def test_same_side_blinker_leaves_lane_turn_in_charge(rt):
+  d = Drive(rt)
+  assert d.at(480., car=cs(right=True)) is None and rt.why == "blinker"
+  assert d.at(481.) == "turnRight"
+
+
+def test_lane_change_in_progress_wins(rt):
+  d = Drive(rt)
+  assert d.at(480., changing=True) is None and rt.why == "lane_change"
+  assert d.at(481.) == "turnRight"
+
+
+def test_stopped_keeps_the_last_match(rt):
+  d = Drive(rt)
+  assert d.at(480.) == "turnRight"
+  assert d.at(480., v=0., heading=250.) == "turnRight"  # bearing wanders at a stop
+
+
+def test_setting_off(tmp_path, logged):
+  (tmp_path / "route_turn_off").write_text("")
+  d = Drive(RouteTurn(path=str(write_nav(tmp_path / "nav.json")), base_dir=str(tmp_path)))
+  assert d.at(480.) is None and d.rt.why == "off"
+
+
+@pytest.mark.parametrize("make,why", [
+  (lambda p: None, "missing"),
+  (lambda p: p.write_text("{not json"), "bad"),
+  (lambda p: write_nav(p, asof=WALL - 7 * 3600), "stale"),
+  (lambda p: write_nav(p, active=False), "inactive"),
+  (lambda p: write_nav(p, p=[ll(0.)]), "bad"),
+])
+def test_missing_stale_bad_file(tmp_path, logged, make, why):
+  path = tmp_path / "nav.json"
+  make(path)
+  d = Drive(RouteTurn(path=str(path), base_dir=str(tmp_path)))
+  assert d.at(480.) is None and d.rt.why == why
+
+
+def test_reload_on_mtime_change_and_stat_rate(tmp_path, logged):
+  path = tmp_path / "nav.json"
+  d = Drive(RouteTurn(path=str(path), base_dir=str(tmp_path)))
+  assert d.at(480.) is None and d.rt.why == "missing"
+  write_nav(path)
+  assert d.at(480.) is None                 # no new stat inside the second
+  d.now += 1.0
+  assert d.at(480.) == "turnRight"
+  write_nav(path, slug="turn-left")
+  os.utime(path, (WALL, WALL))
+  d.now += 1.0
+  assert d.at(481.) == "turnLeft"
+
+
+def test_never_raises(rt):
+  assert rt.update(None, ("x", None, 3), "fast", False, now=0., wall=WALL) is None
+  assert rt.why == "error"
+
+
+def test_logs_each_change_of_output(rt, logged):
+  d = Drive(rt)
+  d.at(400.)
+  d.at(480.)
+  d.at(481.)
+  d.at(482., car=cs(left=True))
+  assert [a[1] for a, _ in logged] == ["turnRight", "none"]
+  ctx = logged[1][0][3]
+  assert ctx["rid"] == "r1" and ctx["step"] == 1 and ctx["slug"] == "turn-right"
+  assert ctx["desire"] == "turnRight" and ctx["why"] == "opposite_blinker" and ctx["v"] == 5.0 and ctx["dist"] == 18.0

@@ -1,0 +1,270 @@
+"""Canopy route turn: the route leans the model's turn intent.
+
+Zia pushes the active route to /data/canopy/lookahead/nav.json:
+  {"v":1, "asof":s, "active":bool, "rid":str, "p":[[lat,lon],...],
+   "steps":[{"i":index into p, "a":slug, "t":text, "lane":text, "lat", "lon"}]}
+
+Coming up on a left or right the route takes, this gives DesireHelper the desire the blinker-driven
+lane turn would (turnLeft / turnRight), or keepLeft / keepRight before a keep, fork or ramp, so the
+model's planned path bends that way with no blinker. Not a lane change and not a steer of its own:
+the wheel still follows the model.
+
+Turns: from max(30 m, 3 s at v_ego) out until 15 m past the point, below 30 mph only. Keep, fork,
+ramp: from max(150 m, 6 s) out until 30 m past, any speed. The opposite blinker, or his torque
+against the lean past the car's steeringPressed threshold, drops it for the rest of that step. A
+same-side blinker leaves the lane turn in charge, and a lane change in progress always wins.
+
+Off with /data/canopy/route_turn_off (settings page "route turn"). Each change of output goes to the
+decision log, with why when it is none. No network, never raises; nav.json and the off flag are
+stat'ed at most once a second and nav.json is reloaded only when its mtime changes.
+"""
+import json
+import math
+import os
+import time
+
+try:
+  from openpilot.sunnypilot.canopy.decision_log import log_decision as _log_decision
+except Exception:
+  _log_decision = None
+try:
+  from openpilot.sunnypilot.canopy import settings_store
+except Exception:
+  settings_store = None
+
+FEATURE = "route_turn"
+NAV_PATH = "/data/canopy/lookahead/nav.json"
+STALE_S = 6 * 3600.
+REFRESH_S = 1.0
+MATCH_M = 40.
+MATCH_DEG = 45.
+STOPPED_MS = 1.0          # below this the GPS bearing wanders: keep the last match
+MS_PER_MPH = 0.44704
+
+TURN_FROM_M, TURN_FROM_S, TURN_PAST_M = 30., 3.0, 15.
+TURN_MAX_MS = 30. * MS_PER_MPH
+KEEP_FROM_M, KEEP_FROM_S, KEEP_PAST_M = 150., 6.0, 30.
+
+# slugs that are no maneuver of their own: look past them to the next one
+PASS_SLUGS = {"straight", "depart", "continue", "name-change", "merge"}
+_TURN_HEADS = ("turn", "slight", "sharp")
+_KEEP_HEADS = ("keep", "fork", "ramp", "exit", "off")
+M_PER_DEG_LAT = 111320.
+
+
+def _angle_diff(a, b):
+  return abs((a - b + 180.0) % 360.0 - 180.0)
+
+
+def desire_for_slug(slug):
+  """'turnLeft' / 'turnRight' / 'keepLeft' / 'keepRight' for a route slug, else None (uturn, roundabout...)."""
+  parts = str(slug or "").strip().lower().split("-")
+  if len(parts) < 2 or parts[-1] not in ("left", "right"):
+    return None
+  side = "Left" if parts[-1] == "left" else "Right"
+  if parts[0] in _TURN_HEADS:
+    return "turn" + side
+  if parts[0] in _KEEP_HEADS:
+    return "keep" + side
+  return None
+
+
+def _off(base_dir):
+  if settings_store is None:
+    return False
+  try:
+    return not settings_store.flag(FEATURE).get(base_dir)
+  except Exception:
+    return False
+
+
+class RouteTurn:
+  """Runs in DesireHelper.update (modeld) every model frame."""
+
+  def __init__(self, path=NAV_PATH, base_dir=None):
+    self.path = path
+    self.base_dir = base_dir
+    self.mtime = None
+    self.status = "missing"
+    self.off = False
+    self._next_stat = -1e9
+    self._cancelled = None     # (rid, step index) the driver called off
+    self._last = None          # output last logged
+    self.why = None
+    self._clear()
+
+  def _clear(self):
+    self.rid, self.asof, self.active = None, 0., False
+    self.steps, self.xy, self.cum, self.brg = [], [], [], []
+    self._lat0, self._m_lon = 0., M_PER_DEG_LAT
+    self._k = None
+    self._along = None
+
+  def refresh(self, now):
+    if now < self._next_stat:
+      return
+    self._next_stat = now + REFRESH_S
+    self.off = _off(self.base_dir)
+    try:
+      mtime = os.stat(self.path).st_mtime
+    except OSError:
+      self.mtime, self.status = None, "missing"
+      self._clear()
+      return
+    if mtime == self.mtime:
+      return
+    self.mtime = mtime
+    self._clear()
+    try:
+      with open(self.path) as f:
+        self._load(json.load(f))
+      self.status = "ok"
+    except Exception:
+      self._clear()
+      self.status = "bad"
+
+  def _load(self, d):
+    pts = [(float(a), float(b)) for a, b in d["p"]]
+    if len(pts) < 2:
+      raise ValueError("short route")
+    steps = []
+    for s in d.get("steps", []):
+      if isinstance(s, dict):
+        steps.append(dict(s, i=min(max(int(s["i"]), 0), len(pts) - 1)))
+    self.rid = str(d.get("rid", ""))
+    self.asof = float(d.get("asof", 0.))
+    self.active = bool(d.get("active", False))
+    self._lat0 = sum(p[0] for p in pts) / len(pts)
+    self._m_lon = M_PER_DEG_LAT * math.cos(math.radians(self._lat0))
+    self.steps = steps
+    self.xy = [self._proj(a, b) for a, b in pts]
+    self.cum, self.brg = [0.], []
+    for (ax, ay), (bx, by) in zip(self.xy, self.xy[1:]):
+      self.cum.append(self.cum[-1] + math.hypot(bx - ax, by - ay))
+      self.brg.append(math.degrees(math.atan2(bx - ax, by - ay)) % 360.)
+
+  def _proj(self, lat, lon):
+    return (lon * self._m_lon, (lat - self._lat0) * M_PER_DEG_LAT)
+
+  def _usable(self, wall):
+    if self.status != "ok":
+      return self.status
+    if not self.active:
+      return "inactive"
+    if wall - self.asof > STALE_S:
+      return "stale"
+    return "ok"
+
+  def match(self, lat, lon, heading):
+    """Along-route metres of the car on the nearest segment within MATCH_M and MATCH_DEG, else None.
+    Searches a short stretch ahead of the last match first, the whole route only when that misses."""
+    n = len(self.xy) - 1
+    cx, cy = self._proj(lat, lon)
+    hit = None
+    if self._k is not None:
+      hit = self._best(cx, cy, heading, range(max(0, self._k - 2), min(n, self._k + 50)))
+    if hit is None:
+      hit = self._best(cx, cy, heading, range(n))
+    if hit is None:
+      self._k = None
+      return None
+    self._k = hit[1]
+    return hit[2]
+
+  def _best(self, cx, cy, heading, ks):
+    best = None
+    for k in ks:
+      seg = self.cum[k + 1] - self.cum[k]
+      if seg <= 0. or _angle_diff(self.brg[k], heading) > MATCH_DEG:
+        continue
+      (ax, ay), (bx, by) = self.xy[k], self.xy[k + 1]
+      t = min(max(((cx - ax) * (bx - ax) + (cy - ay) * (by - ay)) / (seg * seg), 0.), 1.)
+      d = math.hypot(cx - (ax + t * (bx - ax)), cy - (ay + t * (by - ay)))
+      if d <= MATCH_M and (best is None or d < best[0]):
+        best = (d, k, self.cum[k] + t * seg)
+    return best
+
+  def next_step(self, along):
+    """(index, step, desire, metres to its point) of the next maneuver not yet released, or None.
+    Negative metres: the car is past the point but still inside its release distance."""
+    for j, s in enumerate(self.steps):
+      slug = str(s.get("a", "")).lower()
+      if slug in PASS_SLUGS:
+        continue
+      desire = desire_for_slug(slug)
+      past = KEEP_PAST_M if desire and desire.startswith("keep") else TURN_PAST_M if desire else 0.
+      dist = self.cum[s["i"]] - along
+      if dist > -past:
+        return j, s, desire, dist
+    return None
+
+  def update(self, carstate, gps, v_ego, lane_changing, now=None, wall=None):
+    """'turnLeft' / 'turnRight' / 'keepLeft' / 'keepRight' for the model's desire now, else None."""
+    try:
+      now = time.monotonic() if now is None else now
+      wall = time.time() if wall is None else wall
+      out, why, ctx = self._evaluate(carstate, gps, float(v_ego), lane_changing, now, wall)
+    except Exception:
+      out, why, ctx = None, "error", {}
+    self.why = why
+    self._log(out, why, ctx, v_ego, gps)
+    return out
+
+  def _evaluate(self, cs, gps, v_ego, lane_changing, now, wall):
+    self.refresh(now)
+    if self.off:
+      return None, "off", {}
+    status = self._usable(wall)
+    if status != "ok":
+      return None, status, {}
+    ctx = {"rid": self.rid}
+    if v_ego < STOPPED_MS and self._along is not None:
+      along = self._along
+    else:
+      if not gps or None in tuple(gps)[:3]:
+        return None, "no_gps", ctx
+      along = self.match(*tuple(gps)[:3])
+      self._along = along
+    if along is None:
+      return None, "off_route", ctx
+    nxt = self.next_step(along)
+    if nxt is None:
+      return None, "no_step", ctx
+    j, step, desire, dist = nxt
+    ctx.update(step=j, slug=step.get("a"), desire=desire, dist=round(dist, 1))
+    if desire is None:
+      return None, "slug", ctx
+    turn = desire.startswith("turn")
+    reach = max(TURN_FROM_M, TURN_FROM_S * v_ego) if turn else max(KEEP_FROM_M, KEEP_FROM_S * v_ego)
+    if dist > reach:
+      return None, "far", ctx
+    if turn and v_ego >= TURN_MAX_MS:
+      return None, "too_fast", ctx
+    if lane_changing:
+      return None, "lane_change", ctx
+    key = (self.rid, j)
+    if self._cancelled == key:
+      return None, "cancelled", ctx
+    left = desire.endswith("Left")
+    same = cs.leftBlinker if left else cs.rightBlinker
+    opposite = cs.rightBlinker if left else cs.leftBlinker
+    against = cs.steeringPressed and ((cs.steeringTorque < 0) if left else (cs.steeringTorque > 0))
+    if opposite or against:
+      self._cancelled = key
+      return None, "opposite_blinker" if opposite else "torque_against", ctx
+    if same:
+      return None, "blinker", ctx
+    return desire, None, ctx
+
+  def _log(self, out, why, ctx, v_ego, gps):
+    if out == self._last:
+      return
+    self._last = out
+    if _log_decision is None:
+      return
+    try:
+      lat, lon = (tuple(gps)[:2] if gps else (None, None))
+      _log_decision(FEATURE, out or "none", 1.0 if out else 0.0,
+                    dict(ctx, v=round(float(v_ego), 1), why=why), live=out is not None, lat=lat, lon=lon)
+    except Exception:
+      pass
