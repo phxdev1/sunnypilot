@@ -386,7 +386,7 @@ def test_match_written_on_change_and_throttled(tmp_path, rt):
   d.at(105.)
   m = read_match(tmp_path)
   assert m["rid"] == "r1" and m["ts"] == WALL and m["idx"] == 10 and m["along_m"] == pytest.approx(105.)
-  assert m["steps_ahead"] == [{"i": 1, "slug": "turn-right", "dist_m": 395.}]
+  assert m["steps_ahead"] == [{"i": 1, "slug": "turn-right", "dist_m": 395., "corner_v": None}]
   assert m["p_ahead"][0] == pytest.approx(ll(105.)) and m["p_ahead"][-1] == pytest.approx(ll(500., 5.))
   assert [x for p in m["p_ahead"][1:-1] for x in p] == pytest.approx([x for k in range(11, 51) for x in ll(10. * k)])
   for north in (106., 107., 108.):         # 0.15 s later: not yet

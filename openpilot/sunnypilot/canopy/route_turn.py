@@ -486,7 +486,7 @@ class RouteTurn:
         if self._lead_override is not None and self._lead_override[0] == p.id:
           p.overrides.add(self._lead_override[1])
         done = p.feed(math.hypot(px - cx, py - cy), ahead, heading, turn_in, against, opposite,
-                      self._last is not None, engaged)
+                      self._last is not None, engaged, v=v_ego)
         if done == "closed":
           self._close(p, wall)
         if done is not None:
@@ -533,6 +533,15 @@ class RouteTurn:
     except Exception:
       pass
 
+  def _spot_key(self, j):
+    """Learned-state key of step j: its open pass's, else the step point and the route's bearing into it."""
+    p = self._pass
+    if p is not None and p.id == (self.rid, j):
+      return p.key()
+    s = self.steps[j]
+    plat, plon = (s["lat"], s["lon"]) if "lat" in s and "lon" in s else self.pts[s["i"]]
+    return learn.spot_key(plat, plon, self.brg[max(s["i"] - 1, 0)])
+
   def _publish_match(self, along, now, wall):
     """The match for other processes: written when it changes (or every MATCH_BEAT_S), at most MATCH_HZ.
     No match is written once, as an empty one. Never raises."""
@@ -546,7 +555,8 @@ class RouteTurn:
       d = {"rid": self.rid, "ts": round(wall, 2), "idx": None, "along_m": None, "steps_ahead": [], "p_ahead": []}
       if key is not None:
         d.update(idx=self._k, along_m=round(along, 1),
-                 steps_ahead=[{"i": j, "slug": s.get("a"), "dist_m": round(self.cum[s["i"]] - along, 1)}
+                 steps_ahead=[{"i": j, "slug": s.get("a"), "dist_m": round(self.cum[s["i"]] - along, 1),
+                               "corner_v": learn.learned_corner_v(self.book.get(self._spot_key(j), wall))}
                               for j, s in enumerate(self.steps) if 0. <= self.cum[s["i"]] - along <= AHEAD_M],
                  p_ahead=self._points_ahead(along))
       os.makedirs(os.path.dirname(self.match_path), exist_ok=True)

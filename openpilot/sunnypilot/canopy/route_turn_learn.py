@@ -9,7 +9,8 @@ heading in) and where he straightened out. Each pass is appended to PASSES_PATH 
 coordinates.
 
 Per spot (step point to 4 dp + 45 deg bucket of the heading in, so the two directions of travel stay
-apart) LEARNED_PATH keeps an EMA of the onset and release distances and his last three directions.
+apart) LEARNED_PATH keeps an EMA of the onset and release distances and his last three directions,
+and an EMA of his speed at the step point (corner_v, m/s; curve_regen's corner target for a turn).
 From the second pass the onset is the lead distance; if he went the other side from the route on 2 of
 his last 3 passes that side wins, until a pass goes the route's way. Nothing here ever turns a spot
 off: a learned value only moves the timing or picks the side. A spot not passed for 90 days decays
@@ -38,6 +39,8 @@ CLOSE_M = 60.             # and the pass closes this far past it
 ABANDON_M = OBSERVE_M + 50.
 HEADING_IN_M = 25.        # heading in is the last one at least this far before the point
 FIGHT_BACK_M = 10.        # a fight with no turn-in of his own puts the onset this much nearer
+MS_PER_MPH = 0.44704
+CORNER_MIN_MS, CORNER_MAX_MS = 8. * MS_PER_MPH, 30. * MS_PER_MPH
 
 
 def bucket(heading):
@@ -131,6 +134,8 @@ class SpotBook:
     if rec.get("release_m") is not None and went != "straight":
       s["release"] = round(_ema(s.get("release"), _clamp(rec["release_m"], RELEASE_MIN_M, RELEASE_MAX_M)), 1)
       s["release_n"] = int(s.get("release_n", 0)) + 1
+    if rec.get("corner_v") is not None:
+      s["corner_v"] = round(_ema(s.get("corner_v"), float(rec["corner_v"])), 2)
     s["dirs"] = (list(s.get("dirs", [])) + [went])[-3:]
     s["route"] = route_side
     s["updated"] = round(wall, 1)
@@ -162,6 +167,13 @@ def learned_release(s):
   return None
 
 
+def learned_corner_v(s):
+  """His speed (m/s) at the step point once the spot has MIN_PASSES, clamped; else None."""
+  if s and int(s.get("n", 0)) >= MIN_PASSES and s.get("corner_v") is not None:
+    return _clamp(s["corner_v"], CORNER_MIN_MS, CORNER_MAX_MS)
+  return None
+
+
 def learned_side(s, route_side):
   """The side for this spot: his, when 2 of his last 3 went the other side and the last did not go
   the route's way; else the route's. Always a side, never none."""
@@ -185,15 +197,17 @@ class Pass:
     self.onset = {}           # side -> metres before the point his turn-in first began
     self.fight_m = None
     self.release_m = None
+    self.corner_v = None      # m/s at the point
     self.overrides = set()
     self.engaged = bool(engaged)
 
   def key(self):
     return spot_key(self.lat, self.lon, self.heading_in)
 
-  def feed(self, d_point, ahead, heading, turn_in, against, opposite, leaning, engaged):
+  def feed(self, d_point, ahead, heading, turn_in, against, opposite, leaning, engaged, v=None):
     """d_point: metres from the point; ahead: along-route metres to it while on the route, else None.
     turn_in: the side he (or the plan) is turning toward past threshold, or None.
+    v: speed (m/s); the first frame at the point is his corner speed.
     Returns 'closed' when the pass is done, 'abandoned' when it never reached the point, else None."""
     self.engaged = self.engaged or bool(engaged)
     if opposite:
@@ -205,6 +219,7 @@ class Pass:
         return "abandoned"
       if d_point <= NEAR_M or (ahead is not None and ahead <= 0.):
         self.passed = True
+        self.corner_v = None if v is None else round(float(v), 2)
       else:
         d_point = ahead if ahead is not None else d_point
         if d_point >= HEADING_IN_M:
@@ -231,5 +246,5 @@ class Pass:
             "heading_out": round(self.heading_out, 1) if self.heading_out is not None else None,
             "intent": self.intent, "went": went,
             "onset_m": self.onset.get(went), "fight_m": self.fight_m,
-            "release_m": self.release_m if went != "straight" else None,
+            "release_m": self.release_m if went != "straight" else None, "corner_v": self.corner_v,
             "override": bool(self.overrides), "overrides": sorted(self.overrides), "engaged": self.engaged}

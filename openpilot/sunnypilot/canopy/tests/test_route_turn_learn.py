@@ -74,7 +74,7 @@ def test_pass_record_and_bus_event(tmp_path, published, logged):
   Car(rt).drive(onset=40., release=20.)
   [rec] = passes(tmp_path)
   assert set(rec) == {"t", "rid", "step", "slug", "lat", "lon", "heading_in", "heading_out", "intent", "went",
-                      "onset_m", "fight_m", "release_m", "override", "overrides", "engaged"}
+                      "onset_m", "fight_m", "release_m", "corner_v", "override", "overrides", "engaged"}
   lat, lon = ll(500.)
   assert (rec["lat"], rec["lon"]) == (round(lat, 4), round(lon, 4))
   assert rec["rid"] == "r1" and rec["step"] == 1 and rec["slug"] == "turn-right" and rec["intent"] == "turnRight"
@@ -134,6 +134,31 @@ def test_learned_timing_only_from_two_passes(tmp_path, published, logged):
   # loaded at start
   outs = Car(make(tmp_path)).drive(onset=80.)
   assert outs[85] is None and outs[75] == "turnRight"
+
+
+def test_corner_v_ema_published_from_two_passes(tmp_path, published, logged):
+  match = tmp_path / "match.json"
+  write_nav(tmp_path / "nav.json", slug="turn-right")
+  rt = RouteTurn(path=str(tmp_path / "nav.json"), base_dir=str(tmp_path), match_path=str(match))
+  car = Car(rt)
+  car.drive()
+  assert passes(tmp_path)[-1]["corner_v"] == 8. and spot(rt)["corner_v"] == 8.
+  rt.book.spots[learn.spot_key(*ll(500.), 0.)]["corner_v"] = 10.
+  car.drive()
+  assert spot(rt)["corner_v"] == pytest.approx(0.3 * 8. + 0.7 * 10.)
+  car.now += 5.
+  car.step(300.)
+  [st] = [s for s in json.loads(match.read_text())["steps_ahead"] if s["slug"] == "turn-right"]
+  assert st["corner_v"] == pytest.approx(9.4)
+
+
+def test_corner_v_only_from_two_passes_and_clamped():
+  mph = learn.MS_PER_MPH
+  assert learn.learned_corner_v({"n": 1, "corner_v": 7.}) is None
+  assert learn.learned_corner_v({"n": 2}) is None
+  assert learn.learned_corner_v({"n": 2, "corner_v": 7.}) == 7.
+  assert learn.learned_corner_v({"n": 2, "corner_v": 1.}) == pytest.approx(8. * mph)
+  assert learn.learned_corner_v({"n": 3, "corner_v": 40.}) == pytest.approx(30. * mph)
 
 
 def test_onset_clamped(tmp_path, published, logged):

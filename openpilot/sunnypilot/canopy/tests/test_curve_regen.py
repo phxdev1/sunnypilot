@@ -26,6 +26,9 @@ class NoRoute:
   def ahead(self, *a):
     return None
 
+  def corner(self, *a):
+    return None
+
 
 @pytest.fixture(autouse=True)
 def quiet(monkeypatch):
@@ -222,9 +225,10 @@ def test_flag_off_does_nothing(tmp_path, quiet):
 
 # ---- curve sources ----
 
-def write_match(path, wall, p_ahead=None):
+def write_match(path, wall, p_ahead=None, steps=()):
   p = p_ahead if p_ahead is not None else [ll(100. + 10. * k) for k in range(41)]
-  path.write_text(json.dumps({"rid": "r1", "ts": wall, "idx": 10, "along_m": 100., "steps_ahead": [], "p_ahead": p}))
+  path.write_text(json.dumps({"rid": "r1", "ts": wall, "idx": 10, "along_m": 100., "steps_ahead": list(steps),
+                              "p_ahead": p}))
   return path
 
 
@@ -327,3 +331,61 @@ def test_flag_off_is_silent(tmp_path):
     frame(c, 1. + 0.05 * i, k=0., d=0., cruise_on=False, a_ego=-0.3)
   assert not c.warn_chime and not c.check.chime and not c.check.epedal_off
 
+
+
+# ---- intersection turns ----
+
+CORNER_PTS = [ll(300. + 10. * k) for k in range(21)] + [ll(500., 10. * k) for k in range(1, 21)]
+
+
+def corner_match(tmp_path, slug, corner_v=None):
+  step = {"i": 3, "slug": slug, "dist_m": 200., "corner_v": corner_v}
+  return cr.RouteCurve(str(write_match(tmp_path / "match.json", WALL, CORNER_PTS, [step])))
+
+
+@pytest.mark.parametrize("slug", ["turn-right", "turn-left", "sharp-right", "slight-left"])
+def test_intersection_turn_is_not_a_curve(tmp_path, slug):
+  rc = corner_match(tmp_path, slug)
+  assert rc.ahead(0., 0., WALL)[0] < 1e-6                 # only the straight legs left
+  assert rc.corner(0., 0., WALL) == (pytest.approx(cr.CORNER_V), pytest.approx(200.))
+
+
+@pytest.mark.parametrize("slug", ["ramp-right", "fork-left", "keep-right"])
+def test_ramps_and_forks_still_curves(tmp_path, slug):
+  rc = corner_match(tmp_path, slug)
+  k, d = rc.ahead(0., 0., WALL)
+  assert k > 0.05 and d == pytest.approx(200., abs=10.)
+  assert rc.corner(0., 0., WALL) is None
+
+
+def test_corner_target_default_then_learned(tmp_path):
+  assert corner_match(tmp_path, "turn-right").corner(0., 0., WALL)[0] == pytest.approx(15. * MPH)
+  rc = corner_match(tmp_path, "turn-right", corner_v=20. * MPH)
+  assert rc.corner(10., 0., WALL + 1.) == (pytest.approx(20. * MPH), pytest.approx(190.))
+
+
+def test_corner_behind_the_car_is_gone(tmp_path):
+  assert corner_match(tmp_path, "turn-right").corner(201., 0., WALL + 1.) is None
+
+
+def test_corner_picks_lever_toward_corner_speed(tmp_path, quiet):
+  c = make(tmp_path)
+  rec = frame(c, 0., v=20., k=0., d=100., plan=None, corner=(15. * MPH, 300.))
+  assert rec["src"] == "corner" and rec["lever"] == "set_speed" and rec["v_target"] == pytest.approx(15. * MPH, abs=0.01)
+  c = make(tmp_path)
+  rec = frame(c, 0., v=20., plan=None, corner=(15. * MPH, 30.))
+  assert rec["src"] == "corner" and rec["lever"] == "warn" and rec["chime"] == "Turn ahead, slow to 15 mph"
+  # already at corner speed: nothing
+  assert frame(make(tmp_path), 0., v=6., plan=None, corner=(15. * MPH, 30.)) is None
+
+
+def test_harder_of_curve_and_corner_wins(tmp_path):
+  rec = frame(make(tmp_path), 0., v=20., k=1. / 50., d=60., corner=(15. * MPH, 300.))
+  assert rec["src"] == "plan"
+  rec = frame(make(tmp_path), 0., v=20., k=1. / 500., d=200., corner=(15. * MPH, 80.))
+  assert rec["src"] == "corner"
+
+
+def test_corner_regen_obeys_the_hard_rules(tmp_path):
+  rec = frame(make(tmp_path), 0., v=20., plan=None, corner=(15. * MPH, 120.), lead_d=20.)
+  assert rec["lever"] == "regen" and rec["blocked"] == "lead"

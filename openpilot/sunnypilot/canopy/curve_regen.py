@@ -3,7 +3,11 @@
 Each model frame (plannerd, next to the speed limit ramp): the tightest curvature ahead is the larger of the
 model plan's over the next 6 s (merge_up.plan_curve_point) and the route's (route_turn_curve's profile of
 the points ahead in route_turn's match file, written from modeld), when that is fresh. The comfortable speed there is
-sqrt(A_LAT / k). From the speed and the distance to that point one lever is chosen:
+sqrt(A_LAT / k). An intersection turn on the route (turn, sharp, slight; not keep, fork or ramp) is no curve:
+its corner (TURN_SKIP_M either side of the point) is left out of the route's curvature, and the target there is
+a corner speed instead, his learned speed at that spot (route_turn_learn corner_v, 2+ passes, 8-30 mph) else
+CORNER_V. Whichever of the curve and the corner needs the harder slowing wins. From the speed and the distance
+to that point one lever is chosen:
   set_speed  lowering the set speed now (ProPILOT ~SET_DECEL after CRUISE_LAG_S) gets there in time; the
              would-be set speed walks down like the speed limit ramp, never jumps and never rises.
   regen      only cancelling cruise does: e-Pedal regen (EPEDAL_P50, minus REGEN_MARGIN) gets there. The cue
@@ -28,7 +32,7 @@ import time
 
 from openpilot.sunnypilot.canopy import route_turn_curve as curve
 from openpilot.sunnypilot.canopy.merge_up import plan_curve_point
-from openpilot.sunnypilot.canopy.route_turn import M_PER_DEG_LAT, MATCH_PATH
+from openpilot.sunnypilot.canopy.route_turn import M_PER_DEG_LAT, MATCH_PATH, desire_for_slug
 
 try:
   from openpilot.sunnypilot.canopy.decision_log import log_decision as _log_decision
@@ -59,6 +63,8 @@ ROUTE_STAT_S = 0.5       # the match file is looked at no more often than this
 ROUTE_STALE_S = 2.0      # a match older than this is ignored
 FLAG_REFRESH_S = 1.0
 V_CRUISE_UNSET = 250. / 3.6   # m/s; ICBM's unset cluster speed is 255 km/h
+CORNER_V = 15. * MS_PER_MPH   # m/s at an intersection turn's point until the spot has learned his
+TURN_SKIP_M = curve.HALF_M + 5.  # route stations this close to a turn's point are the corner, not a curve
 
 
 def target_speed(k: float) -> float:
@@ -98,8 +104,13 @@ def choose(v: float, vt: float, d: float) -> dict:
   return {"lever": "warn", "need": need}
 
 
-def chime_text(vt: float) -> str:
-  return f"Curve ahead, slow to {round(vt / MS_PER_MPH)} mph"
+def chime_text(vt: float, src: str = "") -> str:
+  return f"{'Turn' if src == 'corner' else 'Curve'} ahead, slow to {round(vt / MS_PER_MPH)} mph"
+
+
+def is_turn(slug) -> bool:
+  """An intersection turn (turn, sharp, slight); keeps, forks and ramps stay curves."""
+  return (desire_for_slug(slug) or "").startswith("turn")
 
 
 class SetSpeedRamp:
@@ -164,7 +175,8 @@ class RegenCheck:
 
 
 class RouteCurve:
-  """The route's tightest curvature ahead of the car and how far, from route_turn's published match."""
+  """The route's tightest curvature ahead of the car and how far, and its next intersection turn, from
+  route_turn's published match. A turn's corner is left out of the curvature: it gets a corner speed."""
 
   def __init__(self, path=None):
     self.path = path or MATCH_PATH
@@ -172,6 +184,7 @@ class RouteCurve:
     self.mtime = None
     self.ts = None
     self.xy, self.cum = [], []
+    self.turns = []          # (metres along p_ahead, learned corner m/s or None) per intersection turn
 
   def _read(self, now):
     if now < self._next_stat:
@@ -180,7 +193,7 @@ class RouteCurve:
     try:
       mtime = os.stat(self.path).st_mtime
     except OSError:
-      self.mtime, self.ts, self.xy, self.cum = None, None, [], []
+      self.mtime, self.ts, self.xy, self.cum, self.turns = None, None, [], [], []
       return
     if mtime == self.mtime:
       return
@@ -192,22 +205,42 @@ class RouteCurve:
       m_lon = M_PER_DEG_LAT * math.cos(math.radians(pts[0][0])) if pts else 0.
       self.xy = [((b - pts[0][1]) * m_lon, (a - pts[0][0]) * M_PER_DEG_LAT) for a, b in pts]
       self.cum = curve.arc_lengths(self.xy) if self.xy else []
+      self.turns = [(float(st["dist_m"]), float(st["corner_v"]) if st.get("corner_v") is not None else None)
+                    for st in d.get("steps_ahead") or [] if is_turn(st.get("slug"))]
       self.ts = float(d["ts"])
     except Exception:
-      self.ts, self.xy, self.cum = None, [], []
+      self.ts, self.xy, self.cum, self.turns = None, [], [], []
 
-  def ahead(self, v_ego, now, wall):
-    """(|curvature| 1/m, metres ahead) at the tightest station, or None. The car is taken to have gone on at
-    v_ego since the match was written."""
+  def _s0(self, v_ego, now, wall):
+    """Metres the car has gone on at v_ego since the match was written, or None when there is no fresh one."""
     self._read(now)
     if self.ts is None or len(self.xy) < 2 or not 0. <= wall - self.ts <= ROUTE_STALE_S:
       return None
-    s0 = max(v_ego, 0.) * (wall - self.ts)
+    return max(v_ego, 0.) * (wall - self.ts)
+
+  def ahead(self, v_ego, now, wall):
+    """(|curvature| 1/m, metres ahead) at the tightest station off any turn's corner, or None."""
+    s0 = self._s0(v_ego, now, wall)
+    if s0 is None:
+      return None
     best = None
     for st, k in zip(ROUTE_STATIONS, curve.profile(self.xy, self.cum, s0, ROUTE_STATIONS)):
-      if k is not None and (best is None or abs(k) > best[0]):
+      if k is None or any(abs(s0 + st - ts) <= TURN_SKIP_M for ts, _ in self.turns):
+        continue
+      if best is None or abs(k) > best[0]:
         best = (abs(k), st)
     return best
+
+  def corner(self, v_ego, now, wall):
+    """(corner speed m/s, metres ahead) of the next intersection turn, or None. The speed is his learned one
+    at that spot, else CORNER_V."""
+    s0 = self._s0(v_ego, now, wall)
+    if s0 is None:
+      return None
+    for ts, cv in sorted(self.turns):
+      if ts - s0 > 0.:
+        return (cv if cv is not None else CORNER_V, ts - s0)
+    return None
 
 
 def _flag_on(base_dir):
@@ -264,14 +297,18 @@ class CurveRegen:
     cs, model, lead = sm['carState'], sm['modelV2'], sm['radarState'].leadOne
     now = time.monotonic() if now is None else now
     plan = plan_curve_point(model)
-    route = self.route.ahead(cs.vEgo, now, time.time() if wall is None else wall) if self.on else None
+    wall = time.time() if wall is None else wall
+    route = self.route.ahead(cs.vEgo, now, wall) if self.on else None
+    corner = self.route.corner(cs.vEgo, now, wall) if self.on else None
     return self.update(now, v_ego=cs.vEgo, a_ego=cs.aEgo, v_cruise=v_cruise, cruise_on=cs.cruiseState.enabled,
                        brake=cs.brakePressed, gas=cs.gasPressed,
                        lane_changing=str(model.meta.laneChangeState) != "off",
-                       lead_d=lead.dRel if lead.present else None, plan=plan, route=route)
+                       lead_d=lead.dRel if lead.present else None, plan=plan, route=route, corner=corner)
 
-  def update(self, now, v_ego, a_ego, v_cruise, cruise_on, brake, gas, lane_changing, lead_d, plan, route):
-    """plan, route: (curvature 1/m, metres ahead) or None. Returns this frame's decision, None when off."""
+  def update(self, now, v_ego, a_ego, v_cruise, cruise_on, brake, gas, lane_changing, lead_d, plan, route,
+             corner=None):
+    """plan, route: (curvature 1/m, metres ahead) or None; corner: (corner speed m/s, metres ahead) of the next
+    intersection turn or None. Returns this frame's decision, None when off."""
     self.set_speed_out, self.cancel_out = None, False
     self.last = self.last_check = self.closed = None
     if now >= self._next_flag:
@@ -294,6 +331,10 @@ class CurveRegen:
       src, k, d = "route", route[0], route[1]
     vt = target_speed(k)
     plan_ = choose(v_ego, vt, d) if src is not None else {"lever": "none", "need": 0.}
+    if corner is not None:
+      c_plan = choose(v_ego, corner[0], corner[1])
+      if c_plan["need"] > plan_["need"]:
+        src, k, vt, d, plan_ = "corner", 0., corner[0], corner[1], c_plan
     lever = plan_["lever"]
 
     if lever == "none":
@@ -332,7 +373,7 @@ class CurveRegen:
         if self.curve["live"]:
           self.cancel_out = True
     elif lever == "warn":
-      rec["chime"] = chime_text(vt)
+      rec["chime"] = chime_text(vt, src)
       # a warning, not a control action: chimes whether or not the gate is live
       if not self.curve["warned"]:
         self.curve["warned"] = True
