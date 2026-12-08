@@ -36,6 +36,7 @@ def learn_paths(tmp_path, monkeypatch):
   monkeypatch.setattr(route_turn.learn, "LEARNED_PATH", str(tmp_path / "learned.json"))
   monkeypatch.setattr(route_turn.learn, "PASSES_PATH", str(tmp_path / "passes.jsonl"))
   monkeypatch.setattr(route_turn.learn, "_publish", lambda rec: None)
+  monkeypatch.setattr(route_turn, "LIVE_PATH", str(tmp_path / "route_turn_live.json"))
 
 
 @pytest.fixture
@@ -203,3 +204,39 @@ def test_logs_each_change_of_output(rt, logged):
   ctx = logged[1][0][3]
   assert ctx["rid"] == "r1" and ctx["step"] == 1 and ctx["slug"] == "turn-right"
   assert ctx["desire"] == "turnRight" and ctx["why"] == "opposite_blinker" and ctx["v"] == 5.0 and ctx["dist"] == 18.0
+
+
+def test_live_arrow_follows_the_output(rt, tmp_path):
+  live = tmp_path / "route_turn_live.json"
+  d = Drive(rt)
+  assert d.at(400.) is None and not live.exists()  # nothing written until there is something to show
+  assert d.at(480.) == "turnRight"
+  assert route_turn.live(wall=WALL) == ("turnRight", round(20. * route_turn.FT_PER_M))
+  d.now += 1.
+  d.at(490.)
+  assert route_turn.live(wall=WALL) == ("turnRight", round(10. * route_turn.FT_PER_M))
+  d.now += 1.
+  assert d.at(500., heading=90., east=10.) == "turnRight"
+  assert route_turn.live(wall=WALL)[1] == 0  # past the point: zero feet, not negative
+  assert d.at(500., heading=90., east=16.) is None
+  assert route_turn.live(wall=WALL) is None
+  assert json.loads(live.read_text())["desire"] is None
+
+
+def test_live_arrow_rate_and_stale(rt, tmp_path):
+  d = Drive(rt)
+  d.at(480.)
+  d.at(485.)  # 50 ms later: same output, not rewritten yet
+  assert route_turn.live(wall=WALL)[1] == round(20. * route_turn.FT_PER_M)
+  assert route_turn.live(wall=WALL + route_turn.LIVE_STALE_S + 1) is None
+  assert route_turn.live(path=str(tmp_path / "missing.json")) is None
+
+
+def test_live_arrow_keep_and_off(tmp_path, logged):
+  d = Drive(RouteTurn(path=str(write_nav(tmp_path / "nav.json", slug="fork-left")), base_dir=str(tmp_path)))
+  assert d.at(400.) == "keepLeft"
+  assert route_turn.live(wall=WALL)[0] == "keepLeft"
+  (tmp_path / "route_turn_off").write_text("")
+  d.now += 2.
+  assert d.at(410.) is None and d.rt.why == "off"
+  assert route_turn.live(wall=WALL) is None

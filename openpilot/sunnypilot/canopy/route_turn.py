@@ -21,6 +21,9 @@ passes against the route's wins there. A spot is never skipped; the log names le
 Off with /data/canopy/route_turn_off (settings page "route turn"). Each change of output goes to the
 decision log, with why when it is none. No network, never raises; nav.json and the off flag are
 stat'ed at most once a second and nav.json is reloaded only when its mtime changes.
+
+While the output is not none, the comma screen's arrow reads it and the feet to the maneuver from
+route_turn_live.json on tmpfs (LIVE_HZ, once more when it goes back to none). No coordinates.
 """
 import json
 import math
@@ -35,6 +38,10 @@ try:
   from openpilot.sunnypilot.canopy import settings_store
 except Exception:
   settings_store = None
+try:
+  from openpilot.sunnypilot.canopy.banner import BANNER_DIR
+except Exception:
+  BANNER_DIR = "/dev/shm/canopy"
 from openpilot.sunnypilot.canopy import route_turn_learn as learn
 
 FEATURE = "route_turn"
@@ -55,6 +62,11 @@ PASS_SLUGS = {"straight", "depart", "continue", "name-change", "merge"}
 _TURN_HEADS = ("turn", "slight", "sharp")
 _KEEP_HEADS = ("keep", "fork", "ramp", "exit", "off")
 M_PER_DEG_LAT = 111320.
+FT_PER_M = 3.28084
+LIVE_PATH = os.path.join(BANNER_DIR, "route_turn_live.json")
+LIVE_HZ = 2.0
+LIVE_STALE_S = 2.0
+ARROWS = ("turnLeft", "turnRight", "keepLeft", "keepRight")
 
 
 def _angle_diff(a, b):
@@ -83,11 +95,28 @@ def _off(base_dir):
     return False
 
 
+def live(path=None, wall=None):
+  """(desire, feet) for the arrow on the comma screen, else None. A file older than LIVE_STALE_S is none."""
+  try:
+    with open(path or LIVE_PATH) as f:
+      d = json.load(f)
+    wall = time.time() if wall is None else wall
+    desire, ft = d.get("desire"), d.get("ft")
+    if desire not in ARROWS or ft is None or wall - float(d.get("t", 0.)) > LIVE_STALE_S:
+      return None
+    return desire, max(int(ft), 0)
+  except Exception:
+    return None
+
+
 class RouteTurn:
   """Runs in DesireHelper.update (modeld) every model frame."""
 
-  def __init__(self, path=NAV_PATH, base_dir=None, learned_path=None, passes_path=None):
+  def __init__(self, path=NAV_PATH, base_dir=None, learned_path=None, passes_path=None, live_path=None):
     self.path = path
+    self.live_path = live_path or LIVE_PATH
+    self._live_t = -1e9
+    self._live_out = None
     self.base_dir = base_dir
     self.book = learn.SpotBook(learned_path or learn.LEARNED_PATH)
     self.passes_path = passes_path or learn.PASSES_PATH
@@ -229,6 +258,7 @@ class RouteTurn:
       out, why, ctx = None, "error", {}
     self.why = why
     self._log(out, why, ctx, v_ego, gps)
+    self._live(out, ctx, now, wall)
     return out
 
   def _evaluate(self, cs, gps, v_ego, lane_changing, now, wall, curvature=None):
@@ -337,6 +367,23 @@ class RouteTurn:
     learn.append_pass(rec, self.passes_path)
     learn._publish(rec)
     self.book.learn(p.key(), rec, learn.side_of(desire_for_slug(p.slug) or p.intent), wall)
+
+  def _live(self, out, ctx, now, wall):
+    """The arrow's state for the comma screen: the desire and the feet to its point, or none."""
+    if out is None and self._live_out is None:
+      return
+    if out is not None and out == self._live_out and now - self._live_t < 1.0 / LIVE_HZ:
+      return
+    self._live_t, self._live_out = now, out
+    try:
+      os.makedirs(os.path.dirname(self.live_path), exist_ok=True)
+      tmp = self.live_path + ".tmp"
+      with open(tmp, "w") as f:
+        json.dump({"desire": out, "ft": round(max(float(ctx.get("dist", 0.)), 0.) * FT_PER_M) if out else None,
+                   "t": round(wall, 2)}, f, separators=(",", ":"))
+      os.replace(tmp, self.live_path)
+    except Exception:
+      pass
 
   def _log(self, out, why, ctx, v_ego, gps):
     if out == self._last:

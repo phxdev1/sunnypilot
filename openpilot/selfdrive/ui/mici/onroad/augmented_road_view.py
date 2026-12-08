@@ -14,6 +14,7 @@ from openpilot.selfdrive.ui.mici.onroad.navigation import NavigationPanel, PANEL
 from openpilot.selfdrive.ui.mici.onroad.confidence_ball import ConfidenceBall
 from openpilot.selfdrive.ui.mici.onroad.cameraview import CameraView
 from openpilot.selfdrive.ui.mici.onroad.canopy_banner import CanopyBanner
+from openpilot.selfdrive.ui.mici.onroad.canopy_route_arrow import CanopyRouteArrow
 from openpilot.selfdrive.ui.mici.onroad.parking_tap import ParkingTap
 from openpilot.system.ui.lib.application import FontWeight, gui_app, MousePos, MouseEvent, TextAlignment, TextAlignmentVertical
 from openpilot.system.ui.widgets.label import UnifiedLabel
@@ -185,6 +186,7 @@ class AugmentedRoadView(CameraView):
     self._confidence_ball = ConfidenceBall()
     self._canopy_banner = CanopyBanner()
     self._parking_tap = ParkingTap()
+    self._canopy_route_arrow = CanopyRouteArrow()
     self._offroad_label = UnifiedLabel("start the car to\nuse Canopy", 54, FontWeight.DISPLAY,
                                        text_color=rl.Color(255, 255, 255, int(255 * 0.9)),
                                        alignment=TextAlignment.CENTER,
@@ -284,6 +286,13 @@ class AugmentedRoadView(CameraView):
       self._parking_tap.render(self._parking_tap.place(self._content_rect))
     except Exception:
       pass  # a button must never take the driving view down
+
+    # Canopy route turn: a small arrow and the feet to the maneuver, right edge, steps aside for alerts
+    try:
+      self._canopy_route_arrow.set_blocked(alert_to_render is not None)
+      self._canopy_route_arrow.render(self._content_rect)
+    except Exception:
+      pass  # an arrow must never take the driving view down
 
     # Draw fake rounded border
     rl.draw_rectangle_rounded_lines_ex(self._content_rect, 0.2 * 1.02, 10, 50, rl.BLACK)
