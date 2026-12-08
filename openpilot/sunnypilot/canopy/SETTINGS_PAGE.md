@@ -32,6 +32,8 @@ On/off flag files in /data/canopy (no file = default):
 - leadkind_off: lead classifier. Default on.
 - parking_release_on: parking steering release (garage). Default off; currently ON on the comma.
 - route_turn_off: route turn, the route's next turn/keep/fork leans the model's desire (Dec 8). Default on; control.
+- curve_regen_off: curve regen, set speed down or a cruise cancel (e-Pedal regen) for curves ahead (Dec 8).
+  Default on; control. Shadow: its gate "curve_regen" in gates.json starts closed, closed = log only.
 Values:
 - assist_level: assist strength 1-5 (1 = stock 1.0 Nm, 5 = 2.0 Nm, under 20 mph). Default 1.
 - gates.json "params": lane change auto 50 mph / nudge 25 / lane turn max 19, voice merge delay 1.5 s

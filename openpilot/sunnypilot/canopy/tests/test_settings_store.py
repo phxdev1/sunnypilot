@@ -31,6 +31,7 @@ def write_json(base, name, obj):
   ("voice_merge_street", True, False),
   ("voice_merge_freeway", True, False),
   ("route_turn", False, True),
+  ("curve_regen", False, True),
 ])
 def test_flag_get_set_round_trip(tmp_path, key, on_when_present, default_on):
   sw = flag(key)
@@ -92,8 +93,9 @@ def test_unknown_key_raises():
 def test_flags_order_and_control():
   assert [f.key for f in FLAGS] == ["hud", "look_ahead", "lead_classifier", "parking_release",
                                     "blinker_intent", "forge_route", "turn_release",
-                                    "voice_merge_street", "voice_merge_freeway", "route_turn"]
-  assert [f.control for f in FLAGS] == [False, False, False, True, False, False, True, True, True, True]
+                                    "voice_merge_street", "voice_merge_freeway", "route_turn",
+                                    "curve_regen"]
+  assert [f.control for f in FLAGS] == [False, False, False, True, False, False, True, True, True, True, True]
   assert all(isinstance(f, FlagSwitch) for f in FLAGS)
   with pytest.raises(Exception):
     FLAGS[0].title = "changed"  # frozen

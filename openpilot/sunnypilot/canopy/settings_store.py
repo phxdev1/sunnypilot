@@ -178,6 +178,15 @@ FLAGS = (
     default_on=True,
     control=True,
   ),
+  FlagSwitch(
+    key="curve_regen",
+    title="curve regen",
+    description="Slows for curves ahead: lowers the set speed, or cancels cruise so e-Pedal slows the car.",
+    filename="curve_regen_off",
+    on_when_present=False,
+    default_on=True,
+    control=True,
+  ),
 )
 
 _BY_KEY = {f.key: f for f in FLAGS}

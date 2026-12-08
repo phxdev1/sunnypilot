@@ -16,18 +16,24 @@ PLAN_SECONDS = 6.0     # how far along the model's plan to look for curves
 CURVE_HOLD_S = 5.0     # once a curve blocks it, stay blocked a little so the set speed doesn't flap
 
 
-def plan_max_curvature(model) -> float:
-  """Tightest curvature (1/m) on the model's plan over the next PLAN_SECONDS."""
+def plan_curve_point(model) -> tuple[float, float]:
+  """Tightest curvature (1/m) on the model's plan over the next PLAN_SECONDS, and how far ahead it is (m)."""
   try:
-    ts, yaw, vx = model.position.t, model.orientationRate.z, model.velocity.x
+    ts, yaw, vx, xs = model.position.t, model.orientationRate.z, model.velocity.x, model.position.x
   except AttributeError:
-    return float("inf")  # no plan to look at: don't raise the speed
-  k = 0.
-  for t, r, v in zip(ts, yaw, vx):
+    return float("inf"), 0.  # no plan to look at: don't raise the speed
+  k, d = 0., 0.
+  for t, r, v, x in zip(ts, yaw, vx, xs):
     if t > PLAN_SECONDS:
       break
-    k = max(k, abs(r) / max(v, 3.))
-  return k
+    if abs(r) / max(v, 3.) > k:
+      k, d = abs(r) / max(v, 3.), x
+  return k, d
+
+
+def plan_max_curvature(model) -> float:
+  """Tightest curvature (1/m) on the model's plan over the next PLAN_SECONDS."""
+  return plan_curve_point(model)[0]
 
 
 class MergeUp:

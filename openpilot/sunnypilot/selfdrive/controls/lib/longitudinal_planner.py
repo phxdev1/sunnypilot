@@ -25,6 +25,7 @@ from openpilot.sunnypilot.canopy.auto_resume import AutoResumeShadow
 from openpilot.sunnypilot.canopy.lane_hold import LaneHold
 from openpilot.sunnypilot.canopy.trouble_spot import TroubleSpots
 from openpilot.sunnypilot.canopy.corner_judge import CornerJudge
+from openpilot.sunnypilot.canopy.curve_regen import CurveRegen
 from openpilot.common.swaglog import cloudlog
 
 LongitudinalPlanSource = custom.LongitudinalPlanSP.LongitudinalPlanSource
@@ -48,6 +49,7 @@ class LongitudinalPlannerSP:
     self.auto_resume = AutoResumeShadow()
     self.trouble = TroubleSpots()
     self.corner = CornerJudge()
+    self.curve_regen = CurveRegen()
     self.accel_boost_sp = AccelBoostSP()
     self.openpilot_longitudinal = CP.openpilotLongitudinalControl
 
@@ -172,6 +174,18 @@ class LongitudinalPlannerSP:
         cloudlog.event("canopy_corner_handback_end", **self.corner.last_end)
     except Exception:
       cloudlog.exception("canopy corner judge failed")
+
+    # Canopy: curve regen, SHADOW ONLY. Plans set speed down or a cruise cancel (e-Pedal regen) for the
+    # curve ahead and checks every cancel's regen; logs and publishes, its outputs are not read yet.
+    try:
+      self.curve_regen.update_sm(sm, sm[self.resolver._gps_location_service], v_cruise_cluster)
+      if self.curve_regen.last_check:
+        cloudlog.event("canopy_curve_regen_check", **self.curve_regen.last_check)
+      if self.curve_regen.check.chime:
+        self.curve_regen.check.chime = False
+        cloudlog.event("canopy_curve_regen_epedal_off")
+    except Exception:
+      cloudlog.exception("canopy curve regen failed")
 
     self.sla.update(long_enabled, long_override, v_ego, a_ego, v_cruise_cluster, self.resolver.speed_limit,
                     self.resolver.speed_limit_final_last, has_speed_limit, self.resolver.distance, self.events_sp)
