@@ -27,8 +27,9 @@ def write_nav(path, slug="turn-right", **kw):
   return path
 
 
-def cs(left=False, right=False, pressed=False, torque=0.):
-  return SimpleNamespace(leftBlinker=left, rightBlinker=right, steeringPressed=pressed, steeringTorque=torque)
+def cs(left=False, right=False, pressed=False, torque=0., bs_left=False, bs_right=False):
+  return SimpleNamespace(leftBlinker=left, rightBlinker=right, steeringPressed=pressed, steeringTorque=torque,
+                         leftBlindspot=bs_left, rightBlindspot=bs_right)
 
 
 @pytest.fixture(autouse=True)
@@ -356,3 +357,17 @@ def test_lead_in_same_blinker_and_lane_change(tmp_path, logged):
   assert d.at(300., car=cs(right=True)) is None and d.rt.why == "blinker"
   assert d.at(301., changing=True) is None and d.rt.why == "lane_change"
   assert d.at(302.) == "keepRight"
+
+
+def test_blindspot_busy_rule():
+  assert not route_turn.blindspot_busy(cs())
+  assert route_turn.blindspot_busy(cs(bs_left=True))
+  assert route_turn.blindspot_busy(cs(bs_right=True))
+  assert route_turn.blindspot_busy(SimpleNamespace(leftBlinker=False, rightBlinker=False))  # no radar fields: fail closed
+
+
+def test_keep_needs_both_radars_clear(tmp_path, logged):
+  d = Drive(RouteTurn(path=str(write_bend(tmp_path / "nav.json", 10., slug="fork-right")), base_dir=str(tmp_path)))
+  assert d.at(400., car=cs(bs_left=True)) is None and d.rt.why == "blindspot"
+  assert d.at(401., car=cs(bs_right=True)) is None and d.rt.why == "blindspot"
+  assert d.at(402.) == "keepRight"

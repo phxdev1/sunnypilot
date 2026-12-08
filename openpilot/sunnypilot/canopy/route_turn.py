@@ -58,6 +58,14 @@ LANE_CONF_MIN = 0.5      # blinker_intent's lane_conf_min
 _NUMBERS = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5}
 
 
+def blindspot_busy(cs):
+  """True unless both rear radars report clear. A car state without the fields counts as busy (fail closed)."""
+  try:
+    return bool(cs.leftBlindspot) or bool(cs.rightBlindspot)
+  except AttributeError:
+    return True
+
+
 def parse_lane(text):
   """(side, lanes) from lane guidance text, either may be None. side is 'any' for "any lane"."""
   t = str(text or "").lower()
@@ -338,6 +346,9 @@ class RouteTurn:
       out, why, ctx = self._evaluate(carstate, gps, float(v_ego), lane_changing, now, wall, curvature)
     except Exception:
       out, why, ctx = None, "error", {}
+    if out in ("keepLeft", "keepRight") and blindspot_busy(carstate):
+      # a keep lean can carry the car over a line: same fail-safe as automatic lane changes, both rear radars clear
+      out, why = None, "blindspot"
     self.why = why
     self._curve(plan_xy, ctx)
     self._log(out, why, ctx, v_ego, gps)
