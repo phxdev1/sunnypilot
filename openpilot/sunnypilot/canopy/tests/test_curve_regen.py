@@ -1,3 +1,4 @@
+import json
 import math
 from types import SimpleNamespace
 
@@ -5,7 +6,7 @@ import pytest
 
 from openpilot.sunnypilot.canopy import curve_regen as cr
 from openpilot.sunnypilot.canopy.curve_regen import CurveRegen, RegenCheck, SetSpeedRamp
-from openpilot.sunnypilot.canopy.tests.test_route_turn import WALL, learn_paths, ll, write_nav  # noqa: F401
+from openpilot.sunnypilot.canopy.tests.test_route_turn import WALL, learn_paths, ll  # noqa: F401
 
 MPH = cr.MS_PER_MPH
 
@@ -221,23 +222,50 @@ def test_flag_off_does_nothing(tmp_path, quiet):
 
 # ---- curve sources ----
 
+def write_match(path, wall, p_ahead=None):
+  p = p_ahead if p_ahead is not None else [ll(100. + 10. * k) for k in range(41)]
+  path.write_text(json.dumps({"rid": "r1", "ts": wall, "idx": 10, "along_m": 100., "steps_ahead": [], "p_ahead": p}))
+  return path
+
+
 def test_route_absent_uses_plan_only(tmp_path):
-  c = CurveRegen(gates=StubGates(), base_dir=str(tmp_path), nav_path=str(tmp_path / "nav.json"))
-  gps = SimpleNamespace(latitude=ll(100.)[0], longitude=ll(100.)[1], bearingDeg=0., hasFix=True)
-  assert c.route.ahead(gps.latitude, gps.longitude, gps.bearingDeg, 0., WALL) is None
+  c = CurveRegen(gates=StubGates(), base_dir=str(tmp_path), match_path=str(tmp_path / "match.json"))
+  assert c.route.ahead(10., 0., WALL) is None
   rec = frame(c, 0., v=13.4, k=1. / 50., d=300.)
   assert rec["src"] == "plan"
 
 
-def test_route_curve_from_nav(tmp_path):
-  nav = write_nav(tmp_path / "nav.json")   # 500 m north, then a right angle east
-  rc = cr.RouteCurve(str(nav), str(tmp_path))
-  lat, lon = ll(300.)
-  k, d = rc.ahead(lat, lon, 0., 0., WALL)
+def test_route_curve_from_p_ahead(tmp_path):
+  # 200 m north, then a right angle east: the corner 200 m ahead of the car
+  pts = [ll(300. + 10. * k) for k in range(21)] + [ll(500., 10. * k) for k in range(1, 21)]
+  rc = cr.RouteCurve(str(write_match(tmp_path / "match.json", WALL, pts)))
+  k, d = rc.ahead(0., 0., WALL)
   assert d == pytest.approx(200., abs=10.) and k > 0.05
+  rc = cr.RouteCurve(str(tmp_path / "match.json"))
+  assert rc.ahead(10., 0., WALL + 1.)[1] == pytest.approx(190., abs=10.)   # 1 s on at 10 m/s
   c = make(tmp_path)
   rec = frame(c, 0., v=13.4, k=0.001, d=50., route=(k, d))
   assert rec["src"] == "route"
+
+
+def test_route_stale_match_ignored(tmp_path):
+  rc = cr.RouteCurve(str(write_match(tmp_path / "match.json", WALL)))
+  assert rc.ahead(0., 0., WALL + cr.ROUTE_STALE_S + 0.1) is None
+  assert cr.RouteCurve(str(write_match(tmp_path / "m2.json", WALL, []))).ahead(0., 0., WALL) is None
+
+
+def test_route_file_stat_at_most_2hz(tmp_path):
+  path = tmp_path / "match.json"
+  rc = cr.RouteCurve(str(path))
+  assert rc.ahead(0., 0., WALL) is None
+  write_match(path, WALL)
+  assert rc.ahead(0., 0.2, WALL) is None          # not looked at again yet
+  assert rc.ahead(0., 0.5, WALL) is not None
+
+
+def test_no_route_turn_matcher_in_curve_regen():
+  src = open(cr.__file__).read()
+  assert "RouteTurn" not in src and "_usable" not in src and ".match(" not in src
 
 
 def test_bus_record_has_plan_and_driver(tmp_path, quiet):

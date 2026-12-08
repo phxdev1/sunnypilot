@@ -38,6 +38,7 @@ def learn_paths(tmp_path, monkeypatch):
   monkeypatch.setattr(route_turn.learn, "PASSES_PATH", str(tmp_path / "passes.jsonl"))
   monkeypatch.setattr(route_turn.learn, "_publish", lambda rec: None)
   monkeypatch.setattr(route_turn, "LIVE_PATH", str(tmp_path / "route_turn_live.json"))
+  monkeypatch.setattr(route_turn, "MATCH_PATH", str(tmp_path / "route_turn_match.json"))
 
 
 @pytest.fixture
@@ -371,3 +372,49 @@ def test_keep_needs_both_radars_clear(tmp_path, logged):
   assert d.at(400., car=cs(bs_left=True)) is None and d.rt.why == "blindspot"
   assert d.at(401., car=cs(bs_right=True)) is None and d.rt.why == "blindspot"
   assert d.at(402.) == "keepRight"
+
+
+# ---- the published match ----
+
+def read_match(tmp_path):
+  p = tmp_path / "route_turn_match.json"
+  return json.loads(p.read_text()) if p.exists() else None
+
+
+def test_match_written_on_change_and_throttled(tmp_path, rt):
+  d = Drive(rt)
+  d.at(105.)
+  m = read_match(tmp_path)
+  assert m["rid"] == "r1" and m["ts"] == WALL and m["idx"] == 10 and m["along_m"] == pytest.approx(105.)
+  assert m["steps_ahead"] == [{"i": 1, "slug": "turn-right", "dist_m": 395.}]
+  assert m["p_ahead"][0] == pytest.approx(ll(105.)) and m["p_ahead"][-1] == pytest.approx(ll(500., 5.))
+  assert [x for p in m["p_ahead"][1:-1] for x in p] == pytest.approx([x for k in range(11, 51) for x in ll(10. * k)])
+  for north in (106., 107., 108.):         # 0.15 s later: not yet
+    d.at(north)
+  assert read_match(tmp_path)["along_m"] == pytest.approx(105.)
+  for north in range(109, 119):           # past 0.5 s: a newer one
+    d.at(north)
+  assert read_match(tmp_path)["along_m"] > 109.
+
+
+def test_match_heartbeat_when_still_and_empty_when_lost(tmp_path, rt):
+  d = Drive(rt)
+  d.at(100.)
+  for _ in range(30):
+    d.at(100.)
+  assert read_match(tmp_path)["ts"] == WALL and d.now - rt._match_t < route_turn.MATCH_BEAT_S
+  d.now += 1.
+  d.at(100., heading=180.)                 # wrong way: no match
+  m = read_match(tmp_path)
+  assert m["idx"] is None and m["p_ahead"] == [] and m["steps_ahead"] == []
+  t = os.stat(tmp_path / "route_turn_match.json").st_mtime_ns
+  d.now += 5.
+  d.at(100., heading=180.)
+  assert os.stat(tmp_path / "route_turn_match.json").st_mtime_ns == t   # no match is written once
+
+
+def test_match_written_with_setting_off(tmp_path, logged):
+  (tmp_path / "route_turn_off").write_text("")
+  d = Drive(RouteTurn(path=str(write_nav(tmp_path / "nav.json")), base_dir=str(tmp_path)))
+  assert d.at(480.) is None and d.rt.why == "off"
+  assert read_match(tmp_path)["along_m"] == pytest.approx(480.)

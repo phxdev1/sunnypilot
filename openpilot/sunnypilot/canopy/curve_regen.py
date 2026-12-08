@@ -1,8 +1,8 @@
 """Canopy curve regen: slow for a curve ahead on the Leaf, where ProPILOT owns speed. SHADOW ONLY for now.
 
 Each model frame (plannerd, next to the speed limit ramp): the tightest curvature ahead is the larger of the
-model plan's over the next 6 s (merge_up.plan_curve_point) and the route's (nav.json through route_turn's
-parser and matcher, route_turn_curve's profile), when the route matches. The comfortable speed there is
+model plan's over the next 6 s (merge_up.plan_curve_point) and the route's (route_turn_curve's profile of
+the points ahead in route_turn's match file, written from modeld), when that is fresh. The comfortable speed there is
 sqrt(A_LAT / k). From the speed and the distance to that point one lever is chosen:
   set_speed  lowering the set speed now (ProPILOT ~SET_DECEL after CRUISE_LAG_S) gets there in time; the
              would-be set speed walks down like the speed limit ramp, never jumps and never rises.
@@ -20,13 +20,15 @@ with the plan and what the driver did. Flag "curve_regen" (settings_store, defau
 closed, and closed means log only: set_speed_out and cancel_out stay empty. Nothing reads those yet.
 """
 import bisect
+import json
 import math
+import os
 import threading
 import time
 
 from openpilot.sunnypilot.canopy import route_turn_curve as curve
 from openpilot.sunnypilot.canopy.merge_up import plan_curve_point
-from openpilot.sunnypilot.canopy.route_turn import NAV_PATH, RouteTurn
+from openpilot.sunnypilot.canopy.route_turn import M_PER_DEG_LAT, MATCH_PATH
 
 try:
   from openpilot.sunnypilot.canopy.decision_log import log_decision as _log_decision
@@ -53,6 +55,8 @@ CHECK_S = 0.5
 CHECK_MIN_MPH = 10.      # below the regen table: a cancel tells nothing
 CLOSE_S = 2.0            # a curve closes after this long with no lever wanted
 ROUTE_STATIONS = tuple(float(s) for s in range(0, 301, 10))
+ROUTE_STAT_S = 0.5       # the match file is looked at no more often than this
+ROUTE_STALE_S = 2.0      # a match older than this is ignored
 FLAG_REFRESH_S = 1.0
 V_CRUISE_UNSET = 250. / 3.6   # m/s; ICBM's unset cluster speed is 255 km/h
 
@@ -160,21 +164,47 @@ class RegenCheck:
 
 
 class RouteCurve:
-  """The route's tightest curvature ahead of the car and how far, through route_turn's nav.json parser."""
+  """The route's tightest curvature ahead of the car and how far, from route_turn's published match."""
 
-  def __init__(self, path=NAV_PATH, base_dir=None):
-    self.rt = RouteTurn(path=path, base_dir=base_dir)
+  def __init__(self, path=None):
+    self.path = path or MATCH_PATH
+    self._next_stat = -1e9
+    self.mtime = None
+    self.ts = None
+    self.xy, self.cum = [], []
 
-  def ahead(self, lat, lon, heading, now, wall):
-    rt = self.rt
-    rt.refresh(now)
-    if rt.off or rt._usable(wall) != "ok":
+  def _read(self, now):
+    if now < self._next_stat:
+      return
+    self._next_stat = now + ROUTE_STAT_S
+    try:
+      mtime = os.stat(self.path).st_mtime
+    except OSError:
+      self.mtime, self.ts, self.xy, self.cum = None, None, [], []
+      return
+    if mtime == self.mtime:
+      return
+    self.mtime = mtime
+    try:
+      with open(self.path) as f:
+        d = json.load(f)
+      pts = [(float(a), float(b)) for a, b in d.get("p_ahead") or []]
+      m_lon = M_PER_DEG_LAT * math.cos(math.radians(pts[0][0])) if pts else 0.
+      self.xy = [((b - pts[0][1]) * m_lon, (a - pts[0][0]) * M_PER_DEG_LAT) for a, b in pts]
+      self.cum = curve.arc_lengths(self.xy) if self.xy else []
+      self.ts = float(d["ts"])
+    except Exception:
+      self.ts, self.xy, self.cum = None, [], []
+
+  def ahead(self, v_ego, now, wall):
+    """(|curvature| 1/m, metres ahead) at the tightest station, or None. The car is taken to have gone on at
+    v_ego since the match was written."""
+    self._read(now)
+    if self.ts is None or len(self.xy) < 2 or not 0. <= wall - self.ts <= ROUTE_STALE_S:
       return None
-    along = rt.match(lat, lon, heading)
-    if along is None:
-      return None
+    s0 = max(v_ego, 0.) * (wall - self.ts)
     best = None
-    for st, k in zip(ROUTE_STATIONS, curve.profile(rt.xy, rt.cum, along, ROUTE_STATIONS)):
+    for st, k in zip(ROUTE_STATIONS, curve.profile(self.xy, self.cum, s0, ROUTE_STATIONS)):
       if k is not None and (best is None or abs(k) > best[0]):
         best = (abs(k), st)
     return best
@@ -189,9 +219,9 @@ def _flag_on(base_dir):
 
 
 class CurveRegen:
-  def __init__(self, gates=None, base_dir=None, route=None, nav_path=NAV_PATH):
+  def __init__(self, gates=None, base_dir=None, route=None, match_path=None):
     self.base_dir = base_dir
-    self.route = route if route is not None else RouteCurve(nav_path, base_dir)
+    self.route = route if route is not None else RouteCurve(match_path)
     self.gates = gates
     if gates is None:
       try:
@@ -229,14 +259,12 @@ class CurveRegen:
     except Exception:
       return False
 
-  def update_sm(self, sm, gps, v_cruise, now=None, wall=None):
+  def update_sm(self, sm, v_cruise, now=None, wall=None):
     """Plannerd hook: pull this frame's inputs off the SubMaster. v_cruise is the cluster set speed (m/s)."""
     cs, model, lead = sm['carState'], sm['modelV2'], sm['radarState'].leadOne
     now = time.monotonic() if now is None else now
     plan = plan_curve_point(model)
-    route = None
-    if self.on and gps is not None and getattr(gps, "hasFix", True):
-      route = self.route.ahead(gps.latitude, gps.longitude, gps.bearingDeg, now, time.time() if wall is None else wall)
+    route = self.route.ahead(cs.vEgo, now, time.time() if wall is None else wall) if self.on else None
     return self.update(now, v_ego=cs.vEgo, a_ego=cs.aEgo, v_cruise=v_cruise, cruise_on=cs.cruiseState.enabled,
                        brake=cs.brakePressed, gas=cs.gasPressed,
                        lane_changing=str(model.meta.laneChangeState) != "off",

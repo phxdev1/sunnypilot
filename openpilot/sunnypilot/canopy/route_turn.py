@@ -117,6 +117,10 @@ FT_PER_M = 3.28084
 LIVE_PATH = os.path.join(BANNER_DIR, "route_turn_live.json")
 LIVE_HZ = 2.0
 LIVE_STALE_S = 2.0
+MATCH_PATH = "/dev/shm/canopy/route_turn_match.json"   # this frame's match, for curve_regen in plannerd
+MATCH_HZ = 2.0
+MATCH_BEAT_S = 1.0        # rewritten this often while the match holds still (stopped), so it never reads stale
+AHEAD_M = 400.            # route points in the match file, from the car
 ARROWS = ("turnLeft", "turnRight", "keepLeft", "keepRight")
 
 
@@ -179,13 +183,16 @@ class RouteTurn:
   """Runs in DesireHelper.update (modeld) every model frame."""
 
   def __init__(self, path=NAV_PATH, base_dir=None, learned_path=None, passes_path=None, live_path=None,
-               lanes=None):
+               lanes=None, match_path=None):
     self.path = path
     self.lanes = lanes         # side -> (lanes to that road edge, confidence): blinker_intent.lanes_now
     self._lead_override = None  # ((rid, step), why) a lead-in cancel, for that step's pass
     self.live_path = live_path or LIVE_PATH
     self._live_t = -1e9
     self._live_out = None
+    self.match_path = match_path or MATCH_PATH
+    self._match_t = -1e9
+    self._match_key = None     # (rid, segment, along) last written
     self.base_dir = base_dir
     self.book = learn.SpotBook(learned_path or learn.LEARNED_PATH)
     self.passes_path = passes_path or learn.PASSES_PATH
@@ -355,21 +362,28 @@ class RouteTurn:
     self._live(out, ctx, now, wall)
     return out
 
+  def _locate(self, gps, v_ego):
+    """Along-route metres of the car, or None; "no_gps" when it can't be matched at all."""
+    if v_ego < STOPPED_MS and self._along is not None:
+      return self._along
+    if not gps or None in tuple(gps)[:3]:
+      return "no_gps"
+    self._along = self.match(*tuple(gps)[:3])
+    return self._along
+
   def _evaluate(self, cs, gps, v_ego, lane_changing, now, wall, curvature=None):
     self.refresh(now)
+    status = self._usable(wall)
+    # the match is published whatever this feature's setting: curve_regen reads it
+    along = self._locate(gps, v_ego) if status == "ok" else None
+    self._publish_match(along if isinstance(along, float) else None, now, wall)
     if self.off:
       return None, "off", {}
-    status = self._usable(wall)
     if status != "ok":
       return None, status, {}
     ctx = {"rid": self.rid}
-    if v_ego < STOPPED_MS and self._along is not None:
-      along = self._along
-    else:
-      if not gps or None in tuple(gps)[:3]:
-        return None, "no_gps", ctx
-      along = self.match(*tuple(gps)[:3])
-      self._along = along
+    if along == "no_gps":
+      return None, "no_gps", ctx
     self._observe(cs, gps, v_ego, along, wall, curvature)
     if along is None:
       return None, "off_route", ctx
@@ -518,6 +532,49 @@ class RouteTurn:
         _log_decision(curve.BUS_TOPIC, "shadow", 0.0, rec)
     except Exception:
       pass
+
+  def _publish_match(self, along, now, wall):
+    """The match for other processes: written when it changes (or every MATCH_BEAT_S), at most MATCH_HZ.
+    No match is written once, as an empty one. Never raises."""
+    key = (self.rid, self._k, round(along, 1)) if along is not None else None
+    if key is None and self._match_key is None:
+      return
+    if now - self._match_t < (1.0 / MATCH_HZ if key != self._match_key else MATCH_BEAT_S):
+      return
+    self._match_t, self._match_key = now, key
+    try:
+      d = {"rid": self.rid, "ts": round(wall, 2), "idx": None, "along_m": None, "steps_ahead": [], "p_ahead": []}
+      if key is not None:
+        d.update(idx=self._k, along_m=round(along, 1),
+                 steps_ahead=[{"i": j, "slug": s.get("a"), "dist_m": round(self.cum[s["i"]] - along, 1)}
+                              for j, s in enumerate(self.steps) if 0. <= self.cum[s["i"]] - along <= AHEAD_M],
+                 p_ahead=self._points_ahead(along))
+      os.makedirs(os.path.dirname(self.match_path), exist_ok=True)
+      tmp = self.match_path + ".tmp"
+      with open(tmp, "w") as f:
+        json.dump(d, f, separators=(",", ":"))
+      os.replace(tmp, self.match_path)
+    except Exception:
+      pass
+
+  def _latlon_at(self, m):
+    m = min(max(m, 0.), self.cum[-1])
+    k = min(max(bisect.bisect_right(self.cum, m) - 1, 0), len(self.cum) - 2)
+    seg = self.cum[k + 1] - self.cum[k]
+    t = (m - self.cum[k]) / seg if seg > 0. else 0.
+    (alat, alon), (blat, blon) = self.pts[k], self.pts[k + 1]
+    return [round(alat + t * (blat - alat), 7), round(alon + t * (blon - alon), 7)]
+
+  def _points_ahead(self, along):
+    """[lat, lon] from the car's matched point to AHEAD_M on: the route's own points between, both ends cut."""
+    end = min(along + AHEAD_M, self.cum[-1])
+    out = [self._latlon_at(along)]
+    for i in range(bisect.bisect_right(self.cum, along), len(self.cum)):
+      if self.cum[i] >= end:
+        break
+      out.append([round(self.pts[i][0], 7), round(self.pts[i][1], 7)])
+    out.append(self._latlon_at(end))
+    return out
 
   def _live(self, out, ctx, now, wall):
     """The arrow's state for the comma screen: the desire and the feet to its point, or none."""

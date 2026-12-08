@@ -179,7 +179,7 @@ class LongitudinalPlannerSP:
     # curve ahead and checks every cancel's regen; logs and publishes, its outputs are not read yet.
     # Its two warnings do sound: can't make this curve (once per curve) and e-Pedal off (once per drive).
     try:
-      self.curve_regen.update_sm(sm, sm[self.resolver._gps_location_service], v_cruise_cluster)
+      self.curve_regen.update_sm(sm, v_cruise_cluster)
       if self.curve_regen.last_check:
         cloudlog.event("canopy_curve_regen_check", **self.curve_regen.last_check)
       if self.curve_regen.check.chime:
