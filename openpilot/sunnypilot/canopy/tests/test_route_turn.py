@@ -31,6 +31,13 @@ def cs(left=False, right=False, pressed=False, torque=0.):
   return SimpleNamespace(leftBlinker=left, rightBlinker=right, steeringPressed=pressed, steeringTorque=torque)
 
 
+@pytest.fixture(autouse=True)
+def learn_paths(tmp_path, monkeypatch):
+  monkeypatch.setattr(route_turn.learn, "LEARNED_PATH", str(tmp_path / "learned.json"))
+  monkeypatch.setattr(route_turn.learn, "PASSES_PATH", str(tmp_path / "passes.jsonl"))
+  monkeypatch.setattr(route_turn.learn, "_publish", lambda rec: None)
+
+
 @pytest.fixture
 def logged(monkeypatch):
   out = []

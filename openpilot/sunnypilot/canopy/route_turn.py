@@ -14,6 +14,10 @@ ramp: from max(150 m, 6 s) out until 30 m past, any speed. The opposite blinker,
 against the lean past the car's steeringPressed threshold, drops it for the rest of that step. A
 same-side blinker leaves the lane turn in charge, and a lane change in progress always wins.
 
+Each spot learns from how he drives it (route_turn_learn): from its second pass the lead is where
+his own turn-in began and the release where he straightened out, and a side he took on 2 of his last 3
+passes against the route's wins there. A spot is never skipped; the log names learned or computed.
+
 Off with /data/canopy/route_turn_off (settings page "route turn"). Each change of output goes to the
 decision log, with why when it is none. No network, never raises; nav.json and the off flag are
 stat'ed at most once a second and nav.json is reloaded only when its mtime changes.
@@ -31,6 +35,7 @@ try:
   from openpilot.sunnypilot.canopy import settings_store
 except Exception:
   settings_store = None
+from openpilot.sunnypilot.canopy import route_turn_learn as learn
 
 FEATURE = "route_turn"
 NAV_PATH = "/data/canopy/lookahead/nav.json"
@@ -81,9 +86,13 @@ def _off(base_dir):
 class RouteTurn:
   """Runs in DesireHelper.update (modeld) every model frame."""
 
-  def __init__(self, path=NAV_PATH, base_dir=None):
+  def __init__(self, path=NAV_PATH, base_dir=None, learned_path=None, passes_path=None):
     self.path = path
     self.base_dir = base_dir
+    self.book = learn.SpotBook(learned_path or learn.LEARNED_PATH)
+    self.passes_path = passes_path or learn.PASSES_PATH
+    self._pass = None          # the pass through the maneuver being driven now
+    self._wall = 0.
     self.mtime = None
     self.status = "missing"
     self.off = False
@@ -95,7 +104,7 @@ class RouteTurn:
 
   def _clear(self):
     self.rid, self.asof, self.active = None, 0., False
-    self.steps, self.xy, self.cum, self.brg = [], [], [], []
+    self.steps, self.pts, self.xy, self.cum, self.brg = [], [], [], [], []
     self._lat0, self._m_lon = 0., M_PER_DEG_LAT
     self._k = None
     self._along = None
@@ -137,6 +146,7 @@ class RouteTurn:
     self._lat0 = sum(p[0] for p in pts) / len(pts)
     self._m_lon = M_PER_DEG_LAT * math.cos(math.radians(self._lat0))
     self.steps = steps
+    self.pts = pts
     self.xy = [self._proj(a, b) for a, b in pts]
     self.cum, self.brg = [0.], []
     for (ax, ay), (bx, by) in zip(self.xy, self.xy[1:]):
@@ -193,24 +203,35 @@ class RouteTurn:
         continue
       desire = desire_for_slug(slug)
       past = KEEP_PAST_M if desire and desire.startswith("keep") else TURN_PAST_M if desire else 0.
+      release = learn.learned_release(self._spot(j)) if desire else None
+      past = release if release is not None else past
       dist = self.cum[s["i"]] - along
       if dist > -past:
         return j, s, desire, dist
     return None
 
-  def update(self, carstate, gps, v_ego, lane_changing, now=None, wall=None):
-    """'turnLeft' / 'turnRight' / 'keepLeft' / 'keepRight' for the model's desire now, else None."""
+  def _spot(self, j):
+    """Learned state of step j while its pass is open, else None (beyond OBSERVE_M nothing is learned)."""
+    p = self._pass
+    if p is None or p.id != (self.rid, j):
+      return None
+    return self.book.get(p.key(), self._wall)
+
+  def update(self, carstate, gps, v_ego, lane_changing, now=None, wall=None, curvature=None):
+    """'turnLeft' / 'turnRight' / 'keepLeft' / 'keepRight' for the model's desire now, else None.
+    curvature: the plan's with openpilot in control, else the measured one; yawRate / v_ego if not given."""
     try:
       now = time.monotonic() if now is None else now
       wall = time.time() if wall is None else wall
-      out, why, ctx = self._evaluate(carstate, gps, float(v_ego), lane_changing, now, wall)
+      self._wall = wall
+      out, why, ctx = self._evaluate(carstate, gps, float(v_ego), lane_changing, now, wall, curvature)
     except Exception:
       out, why, ctx = None, "error", {}
     self.why = why
     self._log(out, why, ctx, v_ego, gps)
     return out
 
-  def _evaluate(self, cs, gps, v_ego, lane_changing, now, wall):
+  def _evaluate(self, cs, gps, v_ego, lane_changing, now, wall, curvature=None):
     self.refresh(now)
     if self.off:
       return None, "off", {}
@@ -225,6 +246,7 @@ class RouteTurn:
         return None, "no_gps", ctx
       along = self.match(*tuple(gps)[:3])
       self._along = along
+    self._observe(cs, gps, v_ego, along, wall, curvature)
     if along is None:
       return None, "off_route", ctx
     nxt = self.next_step(along)
@@ -234,8 +256,18 @@ class RouteTurn:
     ctx.update(step=j, slug=step.get("a"), desire=desire, dist=round(dist, 1))
     if desire is None:
       return None, "slug", ctx
+    spot = self._spot(j)
+    side = learn.learned_side(spot, learn.side_of(desire))
+    if side != learn.side_of(desire):
+      ctx.update(route_desire=desire, desire=learn.with_side(desire, side))
+      desire = ctx["desire"]
     turn = desire.startswith("turn")
     reach = max(TURN_FROM_M, TURN_FROM_S * v_ego) if turn else max(KEEP_FROM_M, KEEP_FROM_S * v_ego)
+    onset = learn.learned_onset(spot)
+    reach = onset if onset is not None else reach
+    ctx.update(direction="learned" if "route_desire" in ctx else "computed",
+               timing="learned" if onset is not None or learn.learned_release(spot) is not None else "computed",
+               passes=int(spot.get("n", 0)) if spot else 0)
     if dist > reach:
       return None, "far", ctx
     if turn and v_ego >= TURN_MAX_MS:
@@ -255,6 +287,56 @@ class RouteTurn:
     if same:
       return None, "blinker", ctx
     return desire, None, ctx
+
+  def _observe(self, cs, gps, v_ego, along, wall, curvature):
+    """Feed the open pass, close it into the log, the bus and the book, and open the next. Never raises."""
+    try:
+      if not gps or None in tuple(gps)[:3]:
+        return
+      lat, lon, heading = (float(x) for x in tuple(gps)[:3])
+      engaged = bool(getattr(getattr(cs, "cruiseState", None), "enabled", False))
+      if curvature is None:
+        yaw = getattr(cs, "yawRate", None)
+        curvature = float(yaw) / v_ego if yaw is not None and v_ego > STOPPED_MS else 0.
+      pressed, torque = bool(cs.steeringPressed), float(cs.steeringTorque)
+      turn_in = "left" if (pressed and torque > 0) or curvature > learn.TURN_IN_CURV else \
+        "right" if (pressed and torque < 0) or curvature < -learn.TURN_IN_CURV else None
+      p = self._pass
+      if p is not None:
+        cx, cy = self._proj(p.plat, p.plon)
+        px, py = self._proj(lat, lon)
+        ahead = None
+        if along is not None and 0 <= p.j < len(self.steps) and p.rid == self.rid:
+          ahead = self.cum[self.steps[p.j]["i"]] - along
+        left = learn.side_of(p.intent) == "left"
+        opposite = cs.rightBlinker if left else cs.leftBlinker
+        against = pressed and ((torque < 0) if left else (torque > 0))
+        done = p.feed(math.hypot(px - cx, py - cy), ahead, heading, turn_in, against, opposite,
+                      self._last is not None, engaged)
+        if done == "closed":
+          self._close(p, wall)
+        if done is not None:
+          self._pass = p = None
+      if along is None or p is not None:
+        return
+      nxt = self.next_step(along)
+      if nxt is None:
+        return
+      j, step, desire, dist = nxt
+      if desire is None or not 0. < dist <= learn.OBSERVE_M or (p is not None and p.id == (self.rid, j)):
+        return
+      plat, plon = (step["lat"], step["lon"]) if "lat" in step and "lon" in step else self.pts[step["i"]]
+      p = learn.Pass(self.rid, j, step.get("a"), desire, plat, plon, heading, engaged)
+      p.intent = learn.with_side(desire, learn.learned_side(self.book.get(p.key(), wall), learn.side_of(desire)))
+      self._pass = p
+    except Exception:
+      self._pass = None
+
+  def _close(self, p, wall):
+    rec = p.record(wall)
+    learn.append_pass(rec, self.passes_path)
+    learn._publish(rec)
+    self.book.learn(p.key(), rec, learn.side_of(desire_for_slug(p.slug) or p.intent), wall)
 
   def _log(self, out, why, ctx, v_ego, gps):
     if out == self._last:
