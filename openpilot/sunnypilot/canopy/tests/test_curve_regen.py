@@ -249,3 +249,53 @@ def test_bus_record_has_plan_and_driver(tmp_path, quiet):
   rec = quiet.bus[-1]
   assert rec["levers"] == ["set_speed"] and rec["src"] == "plan"
   assert rec["driver"]["brake"]["t"] == 1. and rec["driver"]["peak_decel"] == 1.5
+
+
+# ---- chimes ----
+
+WARN = dict(v=13.4, k=1. / 4., d=30.)   # even regen can't get there
+
+
+def warn_chimes(c, t0, n=10):
+  out = 0
+  for i in range(n):
+    assert frame(c, t0 + 0.05 * i, **WARN)["lever"] == "warn"
+    if c.warn_chime:
+      c.warn_chime = False
+      out += 1
+  return out
+
+
+@pytest.mark.parametrize("live", [False, True])
+def test_warn_chimes_once_per_curve_gate_or_not(tmp_path, live):
+  c = make(tmp_path, live=live)
+  assert warn_chimes(c, 0.) == 1
+  for i in range(50):
+    frame(c, 1. + 0.05 * i, k=0., d=0.)
+  assert c.curve is None
+  assert warn_chimes(c, 10.) == 1
+
+
+def test_regen_off_chimes_once_per_drive(tmp_path):
+  c = make(tmp_path)
+  chimes = 0
+  for t0 in (0., 5.):   # two weak cancels
+    frame(c, t0, k=0., d=0.)
+    for i in range(1, 13):
+      frame(c, t0 + 0.05 * i, k=0., d=0., cruise_on=False, a_ego=-0.3)
+      if c.check.chime:
+        c.check.chime = False
+        chimes += 1
+  assert c.check.epedal_off and chimes == 1
+
+
+def test_flag_off_is_silent(tmp_path):
+  (tmp_path / "curve_regen_off").write_text("")
+  c = make(tmp_path, live=True)
+  for i in range(10):
+    assert frame(c, 0.05 * i, **WARN) is None
+  frame(c, 1., k=0., d=0.)
+  for i in range(1, 13):
+    frame(c, 1. + 0.05 * i, k=0., d=0., cruise_on=False, a_ego=-0.3)
+  assert not c.warn_chime and not c.check.chime and not c.check.epedal_off
+

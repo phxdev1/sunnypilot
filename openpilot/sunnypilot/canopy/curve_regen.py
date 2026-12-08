@@ -147,8 +147,8 @@ class RegenCheck:
       res = "ok"
     elif now - self._t0 >= CHECK_S:
       res = "weak"
+      self.chime = not self.epedal_off  # once per drive
       self.epedal_off = True
-      self.chime = True
     if res is None:
       return None
     rec = {"origin": self._origin, "result": res, "peak": round(self._peak, 2), "after_s": round(now - self._t0, 2),
@@ -216,6 +216,7 @@ class CurveRegen:
     self.closed = None         # a curve that closed this frame
     self.set_speed_out = None  # m/s for ICBM; only ever set when live
     self.cancel_out = False    # press CANCEL now; only ever set when live
+    self.warn_chime = False    # queued "can't make it" chime, once per curve; whoever plays it clears it
 
   def _live(self, mph):
     if self.gates is None:
@@ -252,6 +253,7 @@ class CurveRegen:
     self._last_t = now
     if not self.on:
       self._cruise_was = False
+      self.warn_chime = self.check.chime = False
       self.closed = self._close()
       return None
 
@@ -303,6 +305,10 @@ class CurveRegen:
           self.cancel_out = True
     elif lever == "warn":
       rec["chime"] = chime_text(vt)
+      # a warning, not a control action: chimes whether or not the gate is live
+      if not self.curve["warned"]:
+        self.curve["warned"] = True
+        self.warn_chime = True
     self._note(rec)
     self.last = rec
     return rec
@@ -343,7 +349,7 @@ class CurveRegen:
     self._curve_n += 1
     mph = v_ego / MS_PER_MPH
     self.curve = {"id": self._curve_n, "t0": now, "src": src, "k_max": k, "dist0": round(d, 1),
-                  "mph0": round(mph, 1), "levers": [], "blocked": set(), "cued": False, "cue": None,
+                  "mph0": round(mph, 1), "levers": [], "blocked": set(), "cued": False, "cue": None, "warned": False,
                   "checks": [], "live": self._live(mph),
                   "driver": {"brake": None, "cancel": None, "peak_decel": 0., "mph_min": round(mph, 1)}}
     self.ramp.reset()

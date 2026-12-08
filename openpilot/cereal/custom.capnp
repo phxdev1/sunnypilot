@@ -132,6 +132,8 @@ struct SelfdriveStateSP @0x81c2f05a394cf4af {
     canopyLotFull @48;
     canopyParking @49;
     canopyParkingEnd @50;
+    canopyCurveWarn @51;
+    canopyRegenOff @52;
   }
 }
 
@@ -397,6 +399,8 @@ struct OnroadEventSP @0xda96579883444c35 {
     canopyLotFull @40;
     canopyParkingStart @41;
     canopyParkingEnd @42;
+    canopyCurveWarn @43;
+    canopyRegenOff @44;
   }
 }
 

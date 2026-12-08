@@ -177,6 +177,7 @@ class LongitudinalPlannerSP:
 
     # Canopy: curve regen, SHADOW ONLY. Plans set speed down or a cruise cancel (e-Pedal regen) for the
     # curve ahead and checks every cancel's regen; logs and publishes, its outputs are not read yet.
+    # Its two warnings do sound: can't make this curve (once per curve) and e-Pedal off (once per drive).
     try:
       self.curve_regen.update_sm(sm, sm[self.resolver._gps_location_service], v_cruise_cluster)
       if self.curve_regen.last_check:
@@ -184,6 +185,10 @@ class LongitudinalPlannerSP:
       if self.curve_regen.check.chime:
         self.curve_regen.check.chime = False
         cloudlog.event("canopy_curve_regen_epedal_off")
+        self.events_sp.add(custom.OnroadEventSP.EventName.canopyRegenOff)
+      if self.curve_regen.warn_chime:
+        self.curve_regen.warn_chime = False
+        self.events_sp.add(custom.OnroadEventSP.EventName.canopyCurveWarn)
     except Exception:
       cloudlog.exception("canopy curve regen failed")
 

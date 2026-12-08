@@ -48,6 +48,10 @@ SLOTS = {
   # Lot mode, nose at the point he reached last time in this bay: one short chime, no voice yet. The
   # stock fallback is that chime, so this works before any custom file is on the comma.
   "lot_full": ("canopyLotFull", "prompt_single_high.wav"),
+  # Curve regen: the curve ahead is too tight even for e-Pedal regen, so he brakes. One chime per curve.
+  "curve_warn": ("canopyCurveWarn", "warning.wav"),
+  # Curve regen: a cancel showed weak regen, so e-Pedal is off and regen won't be planned. Once per drive.
+  "regen_off": ("canopyRegenOff", "prompt_single_low.wav"),
 }
 
 

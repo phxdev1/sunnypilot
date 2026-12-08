@@ -346,6 +346,24 @@ EVENTS_SP: dict[int, dict[str, Alert | AlertCallbackType]] = {
       Priority.MID, VisualAlert.none, AudibleAlertSP.canopyLotFull, 1.6),
   },
 
+  # Curve regen: even e-Pedal regen can't get down to the curve's speed in time. One chime per curve.
+  EventNameSP.canopyCurveWarn: {
+    ET.PERMANENT: Alert(
+      "",
+      "",
+      AlertStatus.normal, AlertSize.none,
+      Priority.MID, VisualAlert.none, AudibleAlertSP.canopyCurveWarn, 1.6),
+  },
+
+  # Curve regen: a cancel showed weak regen, e-Pedal is off. Once per drive.
+  EventNameSP.canopyRegenOff: {
+    ET.PERMANENT: Alert(
+      "",
+      "",
+      AlertStatus.normal, AlertSize.none,
+      Priority.MID, VisualAlert.none, AudibleAlertSP.canopyRegenOff, 1.6),
+  },
+
   EventNameSP.canopyMergeRight: {
     ET.PERMANENT: Alert(
       "",
