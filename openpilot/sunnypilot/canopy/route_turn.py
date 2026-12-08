@@ -31,6 +31,9 @@ stat'ed at most once a second and nav.json is reloaded only when its mtime chang
 
 While the output is not none, the comma screen's arrow reads it and the feet to the maneuver from
 route_turn_live.json on tmpfs (LIVE_HZ, once more when it goes back to none). No coordinates.
+
+Inside a maneuver's window, given the plan's path, the route's curvature through it is compared with the
+plan's (route_turn_curve), logged and published per maneuver. Shadow: it never changes the output.
 """
 import bisect
 import json
@@ -55,6 +58,7 @@ try:
 except Exception:
   parse_lane, LANE_CONF_MIN = None, 0.5
 from openpilot.sunnypilot.canopy import route_turn_learn as learn
+from openpilot.sunnypilot.canopy import route_turn_curve as curve
 
 FEATURE = "route_turn"
 NAV_PATH = "/data/canopy/lookahead/nav.json"
@@ -158,6 +162,8 @@ class RouteTurn:
     self.book = learn.SpotBook(learned_path or learn.LEARNED_PATH)
     self.passes_path = passes_path or learn.PASSES_PATH
     self._pass = None          # the pass through the maneuver being driven now
+    self._window = None        # ((rid, step), along, dist, ctx) while inside a maneuver's window this frame
+    self.curve = curve.Shadow()
     self._wall = 0.
     self.mtime = None
     self.status = "missing"
@@ -300,9 +306,11 @@ class RouteTurn:
       return None
     return self.book.get(p.key(), self._wall)
 
-  def update(self, carstate, gps, v_ego, lane_changing, now=None, wall=None, curvature=None):
+  def update(self, carstate, gps, v_ego, lane_changing, now=None, wall=None, curvature=None, plan_xy=None):
     """'turnLeft' / 'turnRight' / 'keepLeft' / 'keepRight' for the model's desire now, else None.
-    curvature: the plan's with openpilot in control, else the measured one; yawRate / v_ego if not given."""
+    curvature: the plan's with openpilot in control, else the measured one; yawRate / v_ego if not given.
+    plan_xy: (x, y) of the plan's path in the car frame (modelV2.position), for the curvature shadow only."""
+    self._window = None
     try:
       now = time.monotonic() if now is None else now
       wall = time.time() if wall is None else wall
@@ -311,6 +319,7 @@ class RouteTurn:
     except Exception:
       out, why, ctx = None, "error", {}
     self.why = why
+    self._curve(plan_xy, ctx)
     self._log(out, why, ctx, v_ego, gps)
     self._live(out, ctx, now, wall)
     return out
@@ -361,6 +370,8 @@ class RouteTurn:
       if desire is None:
         return None, "far", ctx
       lead, turn, sharp = True, False, None
+    else:
+      self._window = ((self.rid, j), along, dist, {"rid": self.rid, "step": j, "slug": step.get("a"), "desire": desire})
     if sharp is not None and sharp < BEND_DEG:
       return None, "bend", ctx
     if turn and v_ego >= TURN_MAX_MS:
@@ -455,6 +466,27 @@ class RouteTurn:
     learn.append_pass(rec, self.passes_path)
     learn._publish(rec)
     self.book.learn(p.key(), rec, learn.side_of(desire_for_slug(p.slug) or p.intent), wall)
+
+  def _curve(self, plan_xy, ctx):
+    """Shadow: the route's curvature through the maneuver against the plan's. Adds both to ctx; when a
+    maneuver's window ends, its largest gap goes to the decision log and the bus. Never raises."""
+    try:
+      w, rec = self._window, None
+      if w is None:
+        rec = self.curve.close()
+      elif plan_xy is not None:
+        key, along, dist, info = w
+        route = curve.profile(self.xy, self.cum, along)
+        plan = curve.plan_profile(*plan_xy)
+        ctx.update(curve_route=curve.fmt(route), curve_plan=curve.fmt(plan))
+        rec = self.curve.frame(key, info, route, plan, dist)
+      if rec is None:
+        return
+      curve._publish(rec)
+      if _log_decision is not None:
+        _log_decision(curve.BUS_TOPIC, "shadow", 0.0, rec)
+    except Exception:
+      pass
 
   def _live(self, out, ctx, now, wall):
     """The arrow's state for the comma screen: the desire and the feet to its point, or none."""
