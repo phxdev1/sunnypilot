@@ -32,6 +32,8 @@ On/off flag files in /data/canopy (no file = default):
 - leadkind_off: lead classifier. Default on.
 - parking_release_on: parking steering release (garage). Default off; currently ON on the comma.
 - route_turn_off: route turn, the route's next turn/keep/fork leans the model's desire (Dec 8). Default on; control.
+- route_turn_habits_off: route turn habits, with no route set the turn Mark usually makes at the
+  intersection ahead leans the model's desire (Dec 8). Default on; control.
 - curve_regen_off: curve regen, set speed down or a cruise cancel (e-Pedal regen) for curves ahead (Dec 8).
   Default on; control. Shadow: its gate "curve_regen" in gates.json starts closed, closed = log only.
 Values:

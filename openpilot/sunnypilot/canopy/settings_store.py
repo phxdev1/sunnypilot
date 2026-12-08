@@ -179,6 +179,15 @@ FLAGS = (
     control=True,
   ),
   FlagSwitch(
+    key="route_turn_habits",
+    title="route turn habits",
+    description="With no route set, leans toward the turn Mark usually makes at the intersection ahead.",
+    filename="route_turn_habits_off",
+    on_when_present=False,
+    default_on=True,
+    control=True,
+  ),
+  FlagSwitch(
     key="curve_regen",
     title="curve regen",
     description="Slows for curves ahead: lowers the set speed, or cancels cruise so e-Pedal slows the car.",

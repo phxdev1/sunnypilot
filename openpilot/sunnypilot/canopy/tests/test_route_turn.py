@@ -39,6 +39,7 @@ def learn_paths(tmp_path, monkeypatch):
   monkeypatch.setattr(route_turn.learn, "_publish", lambda rec: None)
   monkeypatch.setattr(route_turn, "LIVE_PATH", str(tmp_path / "route_turn_live.json"))
   monkeypatch.setattr(route_turn, "MATCH_PATH", str(tmp_path / "route_turn_match.json"))
+  monkeypatch.setattr(route_turn.habits, "HABITS_PATH", str(tmp_path / "turn_habits.json"))
 
 
 @pytest.fixture

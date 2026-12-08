@@ -29,6 +29,11 @@ Off with /data/canopy/route_turn_off (settings page "route turn"). Each change o
 decision log, with why when it is none. No network, never raises; nav.json and the off flag are
 stat'ed at most once a second and nav.json is reloaded only when its mtime changes.
 
+No active route: the intersection ahead on the car's line (route_turn_habits, same approach bucket) leans
+the way his habits say when the most specific context has p >= 0.8, with the turn window, speed cap,
+overrides and learning above (no route geometry: a 90 deg turn). A route, when active, always wins.
+Off with /data/canopy/route_turn_habits_off (settings page "route turn habits").
+
 While the output is not none, the comma screen's arrow reads it and the feet to the maneuver from
 route_turn_live.json on tmpfs (LIVE_HZ, once more when it goes back to none). No coordinates.
 
@@ -89,8 +94,11 @@ def parse_lane(text):
   return side, k
 from openpilot.sunnypilot.canopy import route_turn_learn as learn
 from openpilot.sunnypilot.canopy import route_turn_curve as curve
+from openpilot.sunnypilot.canopy import route_turn_habits as habits
 
 FEATURE = "route_turn"
+HABITS_FEATURE = "route_turn_habits"
+HABIT_RID = "habit"       # pass and cancel ids of a habit lean: (HABIT_RID, key)
 NAV_PATH = "/data/canopy/lookahead/nav.json"
 STALE_S = 6 * 3600.
 REFRESH_S = 1.0
@@ -156,11 +164,11 @@ def lane_wish(text):
   return side, k or 1
 
 
-def _off(base_dir):
+def _off(base_dir, feature=FEATURE):
   if settings_store is None:
     return False
   try:
-    return not settings_store.flag(FEATURE).get(base_dir)
+    return not settings_store.flag(feature).get(base_dir)
   except Exception:
     return False
 
@@ -183,7 +191,7 @@ class RouteTurn:
   """Runs in DesireHelper.update (modeld) every model frame."""
 
   def __init__(self, path=NAV_PATH, base_dir=None, learned_path=None, passes_path=None, live_path=None,
-               lanes=None, match_path=None):
+               lanes=None, match_path=None, habits_path=None):
     self.path = path
     self.lanes = lanes         # side -> (lanes to that road edge, confidence): blinker_intent.lanes_now
     self._lead_override = None  # ((rid, step), why) a lead-in cancel, for that step's pass
@@ -199,6 +207,9 @@ class RouteTurn:
     self._pass = None          # the pass through the maneuver being driven now
     self._window = None        # ((rid, step), along, dist, ctx) while inside a maneuver's window this frame
     self.curve = curve.Shadow()
+    self.habits = habits.Habits(habits_path or habits.HABITS_PATH)
+    self.habits_off = False
+    self._habit = None         # {"key", "lat", "lon", "hdg", "pred"} the intersection ahead while no route is active
     self._wall = 0.
     self.mtime = None
     self.status = "missing"
@@ -221,6 +232,7 @@ class RouteTurn:
       return
     self._next_stat = now + REFRESH_S
     self.off = _off(self.base_dir)
+    self.habits_off = _off(self.base_dir, HABITS_FEATURE)
     try:
       mtime = os.stat(self.path).st_mtime
     except OSError:
@@ -334,10 +346,10 @@ class RouteTurn:
         return j, s, desire, dist
     return None
 
-  def _spot(self, j):
+  def _spot(self, j, rid=None):
     """Learned state of step j while its pass is open, else None (beyond OBSERVE_M nothing is learned)."""
     p = self._pass
-    if p is None or p.id != (self.rid, j):
+    if p is None or p.id != (self.rid if rid is None else rid, j):
       return None
     return self.book.get(p.key(), self._wall)
 
@@ -380,7 +392,8 @@ class RouteTurn:
     if self.off:
       return None, "off", {}
     if status != "ok":
-      return None, status, {}
+      return self._habit_lean(cs, gps, v_ego, lane_changing, now, wall, curvature, status)
+    self._habit = None
     ctx = {"rid": self.rid}
     if along == "no_gps":
       return None, "no_gps", ctx
@@ -419,11 +432,14 @@ class RouteTurn:
       self._window = ((self.rid, j), along, dist, {"rid": self.rid, "step": j, "slug": step.get("a"), "desire": desire})
     if sharp is not None and sharp < BEND_DEG:
       return None, "bend", ctx
+    return self._rules(cs, (self.rid, j), desire, turn, lead, v_ego, lane_changing, ctx)
+
+  def _rules(self, cs, key, desire, turn, lead, v_ego, lane_changing, ctx):
+    """Speed cap, lane change, cancel and blinker rules for a lean inside its window."""
     if turn and v_ego >= TURN_MAX_MS:
       return None, "too_fast", ctx
     if lane_changing:
       return None, "lane_change", ctx
-    key = (self.rid, j)
     if self._cancelled == key:
       return None, "cancelled", ctx
     left = desire.endswith("Left")
@@ -439,6 +455,65 @@ class RouteTurn:
     if same:
       return None, "blinker", ctx
     return desire, None, ctx
+
+  def _habit_lean(self, cs, gps, v_ego, lane_changing, now, wall, curvature, status):
+    """No active route: the turn his habits give the intersection ahead, inside the routed turn window.
+    why stays the route's status while there is no intersection ahead to speak of."""
+    if self._pass is not None and self._pass.rid != HABIT_RID:
+      self._pass = None
+    if self.habits_off:
+      self._habit = None
+      return None, status, {}
+    self.habits.refresh(now)
+    if not self.habits.usable(wall) or not gps or None in tuple(gps)[:3]:
+      self._habit = None
+      return None, status, {}
+    lat, lon, heading = (float(x) for x in tuple(gps)[:3])
+    if v_ego >= STOPPED_MS:
+      self.habits.observe(lat, lon, heading)
+    t = self._habit_target(lat, lon, heading, v_ego, wall)
+    self._observe(cs, gps, v_ego, None, wall, curvature, habit=t)
+    if t is None:
+      return None, status, {}
+    dist = habits.offset(t["lat"], t["lon"], t["hdg"], lat, lon)[0]
+    ctx = {"source": "habit", "key": t["key"], "dist": round(dist, 1)}
+    if t["pred"] is None:
+      return None, "habit_unsure", ctx
+    side, p, hctx = t["pred"]
+    desire = "turnLeft" if side == "left" else "turnRight"
+    spot = self._spot(t["key"], HABIT_RID)
+    learned = learn.learned_side(spot, side)
+    ctx.update(p=p, ctx=hctx, desire=learn.with_side(desire, learned))
+    if learned != side:
+      ctx.update(habit_desire=desire)
+    reach = learn.learned_onset(spot)
+    ctx.update(direction="learned" if learned != side else "computed",
+               timing="learned" if reach is not None or learn.learned_release(spot) is not None else "computed",
+               passes=int(spot.get("n", 0)) if spot else 0)
+    reach = reach if reach is not None else max(TURN_FROM_M, turn_lead_s(None) * v_ego)
+    if dist > reach:
+      return None, "far", ctx
+    return self._rules(cs, (HABIT_RID, t["key"]), ctx["desire"], True, False, v_ego, lane_changing, ctx)
+
+  def _habit_target(self, lat, lon, heading, v_ego, wall):
+    """The intersection ahead, held until its release distance past it (or the car leaves its road);
+    a fresh one is picked only while moving, with its prediction for the context at that moment."""
+    t = self._habit
+    if t is not None:
+      along, side = habits.offset(t["lat"], t["lon"], t["hdg"], lat, lon)
+      release = learn.learned_release(self._spot(t["key"], HABIT_RID))
+      past = release if release is not None else TURN_PAST_M
+      if along <= -past or (along > 0. and side > 2 * habits.LATERAL_M) or along > learn.ABANDON_M:
+        t = None
+    if t is None and v_ego >= STOPPED_MS:
+      hit = self.habits.ahead(lat, lon, heading, learn.OBSERVE_M)
+      if hit is not None:
+        e = self.habits.keys[hit[0]]
+        t = {"key": hit[0], "lat": e["lat"], "lon": e["lon"], "hdg": e["hdg"], "pred": self.habits.predict(hit[0], wall)}
+        if self._cancelled is not None and self._cancelled[0] == HABIT_RID:
+          self._cancelled = None
+    self._habit = t
+    return t
 
   def _lead_in(self, step, dist, ctx):
     """keepLeft / keepRight toward the lanes the step's text wants, inside LEAD_IN_M, while the car is
@@ -460,8 +535,9 @@ class RouteTurn:
     ctx.update(lead_in="lean", desire=desire)
     return desire
 
-  def _observe(self, cs, gps, v_ego, along, wall, curvature):
-    """Feed the open pass, close it into the log, the bus and the book, and open the next. Never raises."""
+  def _observe(self, cs, gps, v_ego, along, wall, curvature, habit=None):
+    """Feed the open pass, close it into the log, the bus and the book, and open the next. Never raises.
+    habit: the intersection ahead while no route is active (passes open only for a confident one)."""
     try:
       if not gps or None in tuple(gps)[:3]:
         return
@@ -475,23 +551,41 @@ class RouteTurn:
         "right" if (pressed and torque < 0) or curvature < -learn.TURN_IN_CURV else None
       p = self._pass
       if p is not None:
-        cx, cy = self._proj(p.plat, p.plon)
-        px, py = self._proj(lat, lon)
-        ahead = None
-        if along is not None and 0 <= p.j < len(self.steps) and p.rid == self.rid:
-          ahead = self.cum[self.steps[p.j]["i"]] - along
+        if p.rid == HABIT_RID:
+          d_point = habits.dist_m(lat, lon, p.plat, p.plon)
+          ahead = habits.offset(p.plat, p.plon, p.hdg, lat, lon)[0]
+        else:
+          cx, cy = self._proj(p.plat, p.plon)
+          px, py = self._proj(lat, lon)
+          d_point = math.hypot(px - cx, py - cy)
+          ahead = None
+          if along is not None and 0 <= p.j < len(self.steps) and p.rid == self.rid:
+            ahead = self.cum[self.steps[p.j]["i"]] - along
         left = learn.side_of(p.intent) == "left"
         opposite = cs.rightBlinker if left else cs.leftBlinker
         against = pressed and ((torque < 0) if left else (torque > 0))
         if self._lead_override is not None and self._lead_override[0] == p.id:
           p.overrides.add(self._lead_override[1])
-        done = p.feed(math.hypot(px - cx, py - cy), ahead, heading, turn_in, against, opposite,
+        done = p.feed(d_point, ahead, heading, turn_in, against, opposite,
                       self._last is not None, engaged, v=v_ego)
         if done == "closed":
           self._close(p, wall)
         if done is not None:
           self._pass = p = None
-      if along is None or p is not None:
+      if p is not None:
+        return
+      if habit is not None:
+        dist = habits.offset(habit["lat"], habit["lon"], habit["hdg"], lat, lon)[0]
+        if habit["pred"] is None or not 0. < dist <= learn.OBSERVE_M:
+          return
+        desire = "turnLeft" if habit["pred"][0] == "left" else "turnRight"
+        p = learn.Pass(HABIT_RID, habit["key"], "turn-" + habit["pred"][0], desire, habit["lat"], habit["lon"],
+                       heading, engaged)
+        p.hdg = habit["hdg"]
+        p.intent = learn.with_side(desire, learn.learned_side(self.book.get(p.key(), wall), learn.side_of(desire)))
+        self._pass = p
+        return
+      if along is None:
         return
       nxt = self.next_step(along)
       if nxt is None:
