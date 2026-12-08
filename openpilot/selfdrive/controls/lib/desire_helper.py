@@ -144,7 +144,7 @@ class DesireHelper:
     return self._blinker_hold[0] > 0, self._blinker_hold[1] > 0
 
   def update(self, carstate, lateral_active, lane_change_prob, left_edge_detected=False, right_edge_detected=False,
-            lane_info=None, edges=None, gps=None):
+            lane_info=None, edges=None, gps=None, plan_xy=None):
     carstate = _HeldBlinkers(carstate, *self._hold_blinkers(carstate.leftBlinker, carstate.rightBlinker))
     if self.blinker_intent and edges and lane_info:
       try:
@@ -310,7 +310,7 @@ class DesireHelper:
     route = None
     if self.route_turn is not None:
       changing = self.lane_change_state in (LaneChangeState.laneChangeStarting, LaneChangeState.laneChangeFinishing)
-      route = self.route_turn.update(carstate, gps, v_ego, changing)
+      route = self.route_turn.update(carstate, gps, v_ego, changing, plan_xy=plan_xy)
     if self.lane_turn_direction != TurnDirection.none:
       self.desire = TURN_DESIRES[self.lane_turn_direction]
     else:

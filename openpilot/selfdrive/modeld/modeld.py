@@ -476,8 +476,10 @@ def main(demo=False):
           glon = getattr(g, 'longitude', None)
           ghdg = getattr(g, 'bearingDeg', None)
           gps = (glat, glon, ghdg) if None not in (glat, glon, ghdg) else None
+      _pos = modelv2_send.modelV2.position  # Canopy: route turn curvature shadow
+      plan_xy = (list(_pos.x), list(_pos.y)) if len(_pos.x) else None
       DH.update(sm['carState'], sm['carControl'].latActive, lane_change_prob, left_edge, right_edge,
-                lane_info=lane_info, edges=edges, gps=gps)
+                lane_info=lane_info, edges=edges, gps=gps, plan_xy=plan_xy)
       modelv2_send.modelV2.meta.laneChangeState = DH.lane_change_state
       modelv2_send.modelV2.meta.laneChangeDirection = DH.lane_change_direction
       mdv2sp_send.valid = modelv2_send.valid

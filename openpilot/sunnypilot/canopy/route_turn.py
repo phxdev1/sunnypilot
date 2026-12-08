@@ -37,6 +37,7 @@ plan's (route_turn_curve), logged and published per maneuver. Shadow: it never c
 """
 import bisect
 import json
+import re
 import math
 import os
 import time
@@ -53,10 +54,31 @@ try:
   from openpilot.sunnypilot.canopy.banner import BANNER_DIR
 except Exception:
   BANNER_DIR = "/dev/shm/canopy"
-try:
-  from openpilot.sunnypilot.canopy.nav_desire import parse_lane, LANE_CONF_MIN
-except Exception:
-  parse_lane, LANE_CONF_MIN = None, 0.5
+LANE_CONF_MIN = 0.5      # blinker_intent's lane_conf_min
+_NUMBERS = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5}
+
+
+def parse_lane(text):
+  """(side, lanes) from lane guidance text, either may be None. side is 'any' for "any lane"."""
+  t = str(text or "").lower()
+  if not t.strip():
+    return None, None
+  if "any lane" in t:
+    return "any", None
+  i_l, i_r = t.find("left"), t.find("right")
+  side = None
+  if i_l >= 0 and (i_r < 0 or i_l < i_r):
+    side = "left"
+  elif i_r >= 0:
+    side = "right"
+  m = re.search(r"\b(\d|one|two|three|four|five)\b", t)
+  if m:
+    k = int(m.group(1)) if m.group(1).isdigit() else _NUMBERS[m.group(1)]
+  elif re.search(r"\blane\b", t):
+    k = 1
+  else:
+    k = None
+  return side, k
 from openpilot.sunnypilot.canopy import route_turn_learn as learn
 from openpilot.sunnypilot.canopy import route_turn_curve as curve
 
@@ -116,8 +138,6 @@ def desire_for_slug(slug):
 def lane_wish(text):
   """('left' | 'right', lanes from that edge) the step's lane text asks for, else (None, None).
   The first side named wins ("use the left 2 lanes to turn right" is left); "any lane" is none."""
-  if parse_lane is None:
-    return None, None
   side, k = parse_lane(text)
   if side not in ("left", "right"):
     return None, None
