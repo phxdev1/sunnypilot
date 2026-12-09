@@ -125,7 +125,14 @@ class LongitudinalPlannerSP:
         lane = float(max(probs)) if len(probs) else None
       except Exception:
         lane = None
-      if self.parking.update(sm[self.resolver._gps_location_service], CS, CS.vEgo, lane_prob=lane) and self.parking.last_event:
+      road = None
+      try:
+        if sm.updated['liveMapDataSP']:
+          road = sm['liveMapDataSP'].roadName or None
+      except Exception:
+        road = None
+      if self.parking.update(sm[self.resolver._gps_location_service], CS, CS.vEgo, lane_prob=lane,
+                             road_name=road) and self.parking.last_event:
         kind, info = self.parking.last_event
         cloudlog.event(f"canopy_parking_{kind}", **info)
         self.events_sp.add(custom.OnroadEventSP.EventName.canopyParkingStart if kind == "start"

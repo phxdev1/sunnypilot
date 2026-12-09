@@ -239,6 +239,46 @@ def test_starts_on_the_manoeuvre_with_no_map_underneath(ctx):
   assert ctx.posts and ctx.posts[0][0][2] == "parking"
 
 
+PULL_IN = ((6.0, 0.0), (4.0, 20.0), (1.5, 35.0), (0.2, 40.0), (2.0, 55.0), (3.0, 70.0),
+           (3.0, 70.0), (3.0, 70.0), (3.0, 70.0))
+
+
+def test_a_turn_from_a_light_after_driving_does_not_start(ctx):
+  """Dec 9: it fired mid-intersection. 35 mph, stop at the light, then the wheel worked for the turn."""
+  write_index(ctx.idx)
+  m = ctx.m
+  t = 1000.0
+  for _ in range(20):
+    t += 0.6
+    m.update(far(), CS(steer=0.0), 35.0 / 2.23694, now=t)
+  for mph_v, steer in PULL_IN:
+    t += 0.6
+    m.update(far(), CS(steer=steer), mph_v / 2.23694, now=t)
+  assert not m.active
+
+
+def test_waiting_in_an_intersection_on_a_named_road_does_not_start(ctx):
+  """A long red then the turn: the approach is old, but mapd says he is on a public road."""
+  write_index(ctx.idx)
+  m = ctx.m
+  t = 1000.0
+  for mph_v, steer in PULL_IN:
+    t += 0.6
+    m.update(far(), CS(steer=steer), mph_v / 2.23694, now=t, road_name="W Baseline Rd" if t < 1001.0 else None)
+  assert not m.active
+
+
+def test_the_road_name_goes_stale_and_a_lot_pull_in_starts_again(ctx):
+  write_index(ctx.idx)
+  m = ctx.m
+  m.update(far(), CS(), 3.0 / 2.23694, now=1000.0, road_name="W Baseline Rd")
+  t = 1000.0 + parking.ROAD_FRESH_S + 1.0
+  for mph_v, steer in PULL_IN:
+    t += 0.6
+    m.update(far(), CS(steer=steer), mph_v / 2.23694, now=t)
+  assert m.active and m.trigger == "maneuver"
+
+
 def test_a_slow_crawl_with_no_stop_and_no_wheel_does_not_start(ctx):
   write_index(ctx.idx)
   t = 1000.0

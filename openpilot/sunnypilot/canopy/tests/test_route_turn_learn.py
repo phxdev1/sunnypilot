@@ -220,3 +220,19 @@ def test_never_skips(tmp_path, published, logged):
   assert outs[20] == "turnLeft"
   assert all(a[3].get("why") != "skip" for a, _ in logged)
   assert "skip" not in json.dumps(car.rt.book.spots)
+
+
+def test_writes_leave_the_model_loop(monkeypatch):
+  """Dec 9: a slow write must never hold modeld's loop; on the car background() returns at once."""
+  import time as _t
+  from openpilot.sunnypilot.canopy import route_turn_learn as L
+  monkeypatch.setattr(L, "SYNC", False)
+  done = []
+  t0 = _t.monotonic()
+  L.background(lambda: (_t.sleep(0.3), done.append(1)))
+  assert _t.monotonic() - t0 < 0.02
+  for _ in range(100):
+    if done:
+      break
+    _t.sleep(0.01)
+  assert done == [1]

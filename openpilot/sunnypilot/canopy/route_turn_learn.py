@@ -78,7 +78,48 @@ def _clamp(x, lo, hi):
   return min(max(float(x), lo), hi)
 
 
+# Dec 9: route_turn runs inside modeld's 20 Hz loop. Writes to /data (flash) and the bus can stall for tens of ms,
+# and a stalled loop drops camera frames, which turns locationd's inputs invalid ("TAKE CONTROL IMMEDIATELY").
+# So every write leaves the loop: one daemon thread does them in order. If it falls behind, records are dropped,
+# never the frame.
+_Q = None
+SYNC = False   # tests set this: writes happen inline so a test can read them back at once
+
+
+def background(fn, *args):
+  """Run fn(*args) on the writer thread; never blocks, drops when the queue is full."""
+  global _Q
+  if SYNC:
+    try:
+      fn(*args)
+    except Exception:
+      pass
+    return
+  import queue
+  import threading
+  if _Q is None:
+    _Q = queue.Queue(maxsize=256)
+
+    def run():
+      while True:
+        f, a = _Q.get()
+        try:
+          f(*a)
+        except Exception:
+          pass
+
+    threading.Thread(target=run, daemon=True, name="canopy-route-turn-writer").start()
+  try:
+    _Q.put_nowait((fn, args))
+  except Exception:
+    pass
+
+
 def _publish(rec):
+  background(_publish_now, rec)
+
+
+def _publish_now(rec):
   try:
     from openpilot.sunnypilot.canopy import bus as canopy_bus
     canopy_bus.bus().publish(BUS_TOPIC, rec)
@@ -87,6 +128,10 @@ def _publish(rec):
 
 
 def append_pass(rec, path=None):
+  background(_append_pass_now, rec, path)
+
+
+def _append_pass_now(rec, path=None):
   p = path or PASSES_PATH
   try:
     os.makedirs(os.path.dirname(p) or ".", exist_ok=True)
@@ -145,11 +190,14 @@ class SpotBook:
     return s
 
   def save(self):
+    background(self._save_now, json.loads(json.dumps(self.spots)))   # a copy: the loop keeps learning meanwhile
+
+  def _save_now(self, spots):
     tmp = self.path + ".tmp"
     try:
       os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
       with open(tmp, "w") as f:
-        json.dump({"v": 1, "spots": self.spots}, f, separators=(",", ":"))
+        json.dump({"v": 1, "spots": spots}, f, separators=(",", ":"))
       os.replace(tmp, self.path)
     except OSError:
       pass

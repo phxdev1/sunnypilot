@@ -71,8 +71,14 @@ MANEUVER_WINDOW_S = 12.0
 MANEUVER_MAX_MPH = 8.0
 MANEUVER_STOP_MPH = 0.7
 MANEUVER_STEER_DEG = 40.0   # total wheel travel in the window: a bay needs the wheel worked
+# Dec 9 (Mark: "way too aggressive", it fired mid-intersection): a stop then a worked wheel is also every turn from a
+# light. A pull-in is creeping through a lot, so: no manoeuvre start on a named public road (mapd), and none if he was
+# over APPROACH_MAX_MPH at any point in the last APPROACH_S (a turn from a light follows normal driving).
+APPROACH_S = 25.0
+APPROACH_MAX_MPH = 12.0
+ROAD_FRESH_S = 10.0         # a road name seen this recently means he is on a public road
 TRACE_HZ = 2.0
-TRACE_S = 20.0
+TRACE_S = 30.0
 
 # the tap
 TAP_MAX_MPH = 15.0       # under EXIT_MPH, so a tap never starts a mode that is already over
@@ -228,6 +234,7 @@ class Parking:
     self.min_dist = None
     self.travel = self.total = self.stops = self.steer_max = 0.0
     self.trace = collections.deque(maxlen=int(TRACE_S * TRACE_HZ))   # (now, mph, steer_deg, lane_prob)
+    self._road_t = None   # last time mapd named the road he is on
     self._trace_t = -1e9
     self.last_event = None  # ("start" | "end", dict) for the caller to log
 
@@ -372,6 +379,11 @@ class Parking:
 
   def _maneuver(self, now) -> bool:
     """The shape of a pull-in: creeping, at least one stop, the wheel worked, all inside the window."""
+    if self._road_t is not None and now - self._road_t <= ROAD_FRESH_S:
+      return False   # on a named public road: a stop and a turn here is an intersection, not a pull-in
+    approach = [e[1] for e in self.trace if now - e[0] <= APPROACH_S]
+    if approach and max(approach) > APPROACH_MAX_MPH:
+      return False   # he was driving, not creeping through a lot
     win = [e for e in self.trace if now - e[0] <= MANEUVER_WINDOW_S]
     if len(win) < 6:
       return False
@@ -463,9 +475,12 @@ class Parking:
     return None
 
   def update(self, gps, car_state, v_ego: float, lane_prob: float | None = None,
-             now: float | None = None, wall: float | None = None) -> bool:
-    """Returns True on the frame a start or an end happened (see last_event)."""
+             now: float | None = None, wall: float | None = None, road_name: str | None = None) -> bool:
+    """Returns True on the frame a start or an end happened (see last_event). road_name: mapd's current road, when
+    it just published one (None when there is no fresh reading)."""
     now = time.monotonic() if now is None else now
+    if road_name:
+      self._road_t = now
     wall = time.time() if wall is None else wall
     self.last_event = None
     mph = v_ego * MS_TO_MPH

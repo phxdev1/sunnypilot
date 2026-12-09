@@ -478,8 +478,13 @@ def main(demo=False):
           gps = (glat, glon, ghdg) if None not in (glat, glon, ghdg) else None
       _pos = modelv2_send.modelV2.position  # Canopy: route turn curvature shadow
       plan_xy = (list(_pos.x), list(_pos.y)) if len(_pos.x) else None
+      _dh_t0 = time.monotonic()
       DH.update(sm['carState'], sm['carControl'].latActive, lane_change_prob, left_edge, right_edge,
                 lane_info=lane_info, edges=edges, gps=gps, plan_xy=plan_xy)
+      _dh_ms = (time.monotonic() - _dh_t0) * 1000.
+      if _dh_ms > 15. and time.monotonic() - getattr(DH, "_slow_logged", 0.) > 5.:
+        DH._slow_logged = time.monotonic()   # Canopy, Dec 9: the desire step (Canopy hooks) ran long; a slow loop drops frames
+        cloudlog.warning(f"canopy desire step slow: {_dh_ms:.1f} ms")
       modelv2_send.modelV2.meta.laneChangeState = DH.lane_change_state
       modelv2_send.modelV2.meta.laneChangeDirection = DH.lane_change_direction
       mdv2sp_send.valid = modelv2_send.valid

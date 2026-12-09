@@ -705,7 +705,7 @@ class RouteTurn:
       return
     try:
       lat, lon = (tuple(gps)[:2] if gps else (None, None))
-      _log_decision(FEATURE, out or "none", 1.0 if out else 0.0,
-                    dict(ctx, v=round(float(v_ego), 1), why=why), live=out is not None, lat=lat, lon=lon)
+      learn.background(_log_decision, FEATURE, out or "none", 1.0 if out else 0.0,
+                       dict(ctx, v=round(float(v_ego), 1), why=why), out is not None, lat, lon)
     except Exception:
       pass
