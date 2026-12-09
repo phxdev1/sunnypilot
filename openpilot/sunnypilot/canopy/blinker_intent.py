@@ -189,8 +189,8 @@ class BlinkerIntent:
     except OSError:
       pass
 
-  def on_blinker(self, side, mph, lat=None, lon=None, heading=None, now=None):
-    """Called once at blinker-on. Returns the record it logged."""
+  def lanes_now(self, side):
+    """(lanes between the car and the road edge on that side, confidence) over the last second."""
     samples = list(self.history)
     if side == "left":
       edges, stds, probs = [s["edge_l"] for s in samples], [s["std_l"] for s in samples], [s["p1"] for s in samples]
@@ -204,8 +204,11 @@ class BlinkerIntent:
     if lane_w is None:
       lane_w = PARAMS["lane_w_m"]
     near_prob = _median(probs)
+    return lanes_toward(side, edge_m, edge_std, lane_w, near_prob)
 
-    n, conf = lanes_toward(side, edge_m, edge_std, lane_w, near_prob)
+  def on_blinker(self, side, mph, lat=None, lon=None, heading=None, now=None):
+    """Called once at blinker-on. Returns the record it logged."""
+    n, conf = self.lanes_now(side)
     turn_count = multi_turn_count(self.hints, lat, lon, heading, side)
     call, conf, why = decide(side, mph, n, conf, turn_count)
 
