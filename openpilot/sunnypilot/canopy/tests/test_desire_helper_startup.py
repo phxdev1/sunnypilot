@@ -40,8 +40,8 @@ def _stub_params_if_needed():
 
 @pytest.fixture
 def desire_helper_cls():
-  _stub_params_if_needed()
   try:
+    _stub_params_if_needed()
     dh = importlib.import_module("openpilot.selfdrive.controls.lib.desire_helper")
   except ModuleNotFoundError as e:  # opendbc_repo not checked out
     pytest.skip(f"needs the car libraries: {e}")
