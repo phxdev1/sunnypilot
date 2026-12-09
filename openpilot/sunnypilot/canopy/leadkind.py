@@ -6,8 +6,9 @@ small JPEG to Forge's leadclass service at https://forge.mpvt.io/canopy/lead (th
 tailscale can't reach Forge's tailnet IP), with the token in /data/canopy/forge_token. Forge asks Gemini (the OpenRouter key stays
 on Forge) and answers body type, make, model and color, each "unknown" under the 0.8 bar.
 
-The plate is read in a second, separate call only when the lead is close enough for the plate to
-be legible (most often stopped at a light), once per track. On the comma it is held in memory for
+The plate is read in a second, separate call once the plate projects to enough pixels to be legible
+(PLATE_MIN_PX, about 8.5 m on the 1344 camera), and tried again as the car gets bigger in the frame
+until it is read, up to PLATE_TRIES per track (Mark, Dec 9: no fixed distance gate). On the comma it is held in memory for
 the current lead only and shown on the head unit; it is never written to disk or logs here. Forge
 keeps the plate log (plate, GPS, time, make/model/color, crop) per Mark, Dec 5.
 
@@ -31,13 +32,47 @@ OFF_FLAG = "/data/canopy/leadkind_off"
 REALDATA = "/data/media/0/realdata"
 TIMEOUT_S = 6.0
 MIN_CROP_PX = 56  # narrower than this the car is too far to tell anything
-PLATE_MAX_M = 6.0  # plate read only this close (about 55 px of plate on the 1344 camera)
+PLATE_W_M = 0.305  # a US plate is 12 in wide
+PLATE_MIN_PX = 40.0  # first plate try once it projects this wide (about 8.5 m on the 1344 camera)
+PLATE_STEP = 1.3  # an unread plate is tried again once it is this much wider in the frame
+PLATE_TRIES = 4  # per lead track
+DEFAULT_W = 1344
+STATS_PATH = "/data/canopy/leadkind_stats.json"  # why look-ups did or didn't happen (counts only, no plates)
+STATS_EVERY_S = 30.0
 PLATE_MIN_CROP_PX = 220
 CAM_HEIGHT_M = 1.25
 FOCAL = {1928: 2648.0, 1344: 1522.0 * 3 / 4}  # narrow road camera, by frame width (ar/ox vs os04c10)
 
 # calib frame: x forward, y right, z down (relative to the camera); view frame: x right, y down, z forward
 VIEW_FROM_DEVICE = np.array([[0., 1., 0.], [0., 0., 1.], [1., 0., 0.]])
+
+
+_stats: dict = {"counts": {}, "last_error": None, "since": None}
+_stats_lock = threading.Lock()
+_stats_t = [0.0]
+
+
+def note(reason: str, err: str | None = None):
+  """Count one outcome; every STATS_EVERY_S write the counts to STATS_PATH. Never raises."""
+  try:
+    now = time.time()
+    with _stats_lock:
+      c = _stats["counts"]
+      c[reason] = c.get(reason, 0) + 1
+      if _stats["since"] is None:
+        _stats["since"] = round(now)
+      if err:
+        _stats["last_error"] = {"t": round(now), "reason": reason, "msg": err[:300]}
+      if now - _stats_t[0] < STATS_EVERY_S:
+        return
+      _stats_t[0] = now
+      snap = json.dumps(dict(_stats, t=round(now), route=route_name()))
+    tmp = STATS_PATH + ".tmp"
+    with open(tmp, "w") as f:
+      f.write(snap)
+    os.replace(tmp, STATS_PATH)
+  except Exception:
+    pass
 
 
 def rot_from_euler(rpy):
@@ -126,7 +161,10 @@ class LeadKind:
     self.track = None  # (track key, since)
     self.info: dict = {}
     self.plate = None  # current lead's plate for the display (Forge keeps the log)
-    self.asked_plate = False
+    self.plate_tries = 0
+    self.plate_next_px = PLATE_MIN_PX
+    self.plate_pending = False
+    self.w = DEFAULT_W
     self.route = None
     self.vipc = None
     self.lock = threading.Lock()
@@ -145,6 +183,7 @@ class LeadKind:
   def observe(self, lead, rpy, gps):
     """lead: radarState.leadOne; rpy: extrinsicsCalibration.rpyCalib; gps: (lat, lon) or None."""
     if os.path.exists(OFF_FLAG):
+      note("off_flag")
       return
     if not lead.present:
       if self.track is not None:
@@ -157,18 +196,29 @@ class LeadKind:
       self._ask("classify", key, lead, rpy, gps)
     else:
       self.track = (key, self.track[1], float(lead.dRel))
-      if not self.asked_plate and lead.dRel < PLATE_MAX_M:
-        self.asked_plate = self._ask("plate", key, lead, rpy, None)
+      px = self.plate_px(float(lead.dRel))
+      if (self.plate is None and not self.plate_pending and self.plate_tries < PLATE_TRIES
+          and px >= self.plate_next_px and self._ask("plate", key, lead, rpy, gps)):
+        self.plate_pending = True
+        self.plate_tries += 1
+        self.plate_next_px = px * PLATE_STEP
+
+  def plate_px(self, d_m):
+    """How wide the plate of a car d_m ahead is in this camera's pixels."""
+    return FOCAL.get(self.w, FOCAL[DEFAULT_W]) * PLATE_W_M / max(d_m, 0.1)
 
   def _drop(self):
     with self.lock:
-      self.track, self.info, self.plate, self.asked_plate = None, {}, None, False
+      self.track, self.info, self.plate = None, {}, None
+      self.plate_tries, self.plate_next_px, self.plate_pending = 0, PLATE_MIN_PX, False
 
   def _ask(self, kind, key, lead, rpy, gps):
     try:
       self.q.put_nowait((kind, key, float(lead.dRel), float(lead.yRel), list(rpy), gps))
+      note("asked_" + kind)
       return True
     except queue.Full:
+      note("queue_full_" + kind)
       return False
 
   def current(self):
@@ -202,15 +252,19 @@ class LeadKind:
       try:
         fr = self._frame()
         if fr is None:
+          note("no_frame_" + kind)
           continue
         data, w, h, stride, uv_off = fr
+        self.w = w
         box = lead_box(d, y, rpy, w, h)
         if box is None:
+          note(f"no_box_{kind}_w{w}")
           continue
         if kind == "plate":
           x0, y0, x1, y1 = box
           box = (x0, (y0 + y1) // 2 & ~1, x1, y1)  # lower half of the car, where the plate is
           if x1 - x0 < PLATE_MIN_CROP_PX:
+            note("small_crop_plate")
             continue
           img = jpeg(nv12_crop_rgb(data, stride, uv_off, box), 640)
           del data
@@ -221,6 +275,7 @@ class LeadKind:
           if gps:
             hdr["X-Where"] = f"{gps[0]:.6f},{gps[1]:.6f}"
           ans = _post("/plate", img, hdr)
+          note("plate_read" if ans.get("plate") else "plate_unread")
           with self.lock:
             if self.track and self.track[0] == key:  # still the same car ahead
               self.plate = ans.get("plate") or None
@@ -233,8 +288,14 @@ class LeadKind:
           if gps:
             hdr["X-Where"] = f"{gps[0]:.6f},{gps[1]:.6f}"
           ans = _post("/classify", img, hdr)
+          note("classified")
           with self.lock:
             if self.track and self.track[0] == key:
               self.info = {k: ans.get(k) for k in ("kind", "kind_conf", "make", "model", "color")}
-      except Exception:
-        pass  # display only: on any error the app draws a generic car
+      except Exception as e:  # display only: on any error the app draws a generic car
+        note(f"error_{kind}_{type(e).__name__}", str(e))
+      finally:
+        if kind == "plate":
+          with self.lock:
+            if self.track and self.track[0] == key:
+              self.plate_pending = False

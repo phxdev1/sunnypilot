@@ -582,7 +582,8 @@ def build_frame(sm) -> dict:
     lk = lead_kind()
     rpy = list(sm["extrinsicsCalibration"].rpyCalib) or [0.0, 0.0, 0.0]
     lk.observe(lead, rpy, (g.latitude, g.longitude) if g is not None else None)
-  except Exception:
+  except Exception as e:
+    leadkind.note("hudd_" + type(e).__name__, str(e))
     lk = None  # display only
   if lead.present:
     f["lead"] = {"m": _r(lead.dRel, 1), "y": _r(lead.yRel, 2), "rel_mph": _r(lead.vRel * MS_TO_MPH, 1),
