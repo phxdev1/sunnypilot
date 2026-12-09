@@ -15,8 +15,6 @@ BOUNDS = {
     "lane_change_speed_min_mph": (25.0, 15.0, 35.0),
     "lane_change_auto_min_mph": (50.0, 40.0, 65.0),
     "lane_turn_max_mph": (None, 10.0, 25.0),
-    "voice_merge_delay_s": (1.5, 1.0, 3.0),
-    "voice_merge_window_s": (8.0, 5.0, 12.0),
 }
 
 _cache = None

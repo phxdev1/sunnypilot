@@ -28,8 +28,6 @@ def write_json(base, name, obj):
   ("blinker_intent", False, True),
   ("forge_route", False, True),
   ("turn_release", False, True),
-  ("voice_merge_street", True, False),
-  ("voice_merge_freeway", True, False),
   ("route_turn", False, True),
   ("route_turn_habits", False, True),
   ("curve_regen", False, True),
@@ -93,10 +91,9 @@ def test_unknown_key_raises():
 
 def test_flags_order_and_control():
   assert [f.key for f in FLAGS] == ["hud", "look_ahead", "lead_classifier", "parking_release",
-                                    "blinker_intent", "forge_route", "turn_release",
-                                    "voice_merge_street", "voice_merge_freeway", "route_turn",
+                                    "blinker_intent", "forge_route", "turn_release", "route_turn",
                                     "route_turn_habits", "curve_regen"]
-  assert [f.control for f in FLAGS] == [False, False, False, True, False, False, True, True, True, True, True, True]
+  assert [f.control for f in FLAGS] == [False, False, False, True, False, False, True, True, True, True]
   assert all(isinstance(f, FlagSwitch) for f in FLAGS)
   with pytest.raises(Exception):
     FLAGS[0].title = "changed"  # frozen
@@ -124,7 +121,7 @@ def test_gate_summary_missing_is_empty(tmp_path):
 def test_tuned_values_skips_prev_and_scalars(tmp_path):
   write_json(tmp_path, "gates.json", {"params": {
     "lane_turn": {"max_mph": "19"},
-    "voice_merge": {"delay_s": 1.5, "clean_window_s": "8"},
+    "trouble_spot": {"heads_up_s": 9.5, "passes": "2"},
     "lane_turn:prev": {"max_mph": "15"},
     "lead_classifier": {"bar": "0.8", "bar:prev": "0.7"},
     "lane_change_auto_min_mph": "50.0",
@@ -134,8 +131,8 @@ def test_tuned_values_skips_prev_and_scalars(tmp_path):
   assert rows == [
     ("lane_turn max_mph", "19"),
     ("lead_classifier bar", "0.8"),
-    ("voice_merge clean_window_s", "8"),
-    ("voice_merge delay_s", "1.5"),
+    ("trouble_spot heads_up_s", "9.5"),
+    ("trouble_spot passes", "2"),
   ]
   assert not any("prev" in name for name, _ in rows)
   assert not any("lane_change_auto_min_mph" == name for name, _ in rows)

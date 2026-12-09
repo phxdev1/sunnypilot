@@ -38,8 +38,7 @@ On/off flag files in /data/canopy (no file = default):
   Default on; control. Shadow: its gate "curve_regen" in gates.json starts closed, closed = log only.
 Values:
 - assist_level: assist strength 1-5 (1 = stock 1.0 Nm, 5 = 2.0 Nm, under 20 mph). Default 1.
-- gates.json "params": lane change auto 50 mph / nudge 25 / lane turn max 19, voice merge delay 1.5 s
-  and clean window 8 s, trouble spot heads-up 9 s / 50 m / 2 passes, lead bar 0.8, Zia quiet 5 s.
+- gates.json "params": lane change auto 50 mph / nudge 25 / lane turn max 19, trouble spot heads-up 9 s / 50 m / 2 passes, lead bar 0.8, Zia quiet 5 s.
   Written by Forge (gate thread); read-only on the page.
 - params_in_use.json: what the comma actually used last drive. Read-only.
 - garage.json: garage spot (zone_m, heading). Never show lat/lon.
@@ -65,8 +64,8 @@ onramp_merges, trouble_spots, handback_corners, hold_targets, blinker_hints.
   Forge). Proposed d05818a to leafci (replaces turn thread's 2ee6d33 candidate, contains it).
 - Next: after it ships, look at the page on the comma.
 - Step 2b (Nov 27): loaded the rest in. FLAGS now 9 (added blinker_intent_off, forge_route_off,
-  turn_release.off, voice_merge_live, voice_merge_live_freeway; the voice pair is present=on and Forge
-  may flip it). New canopy_driving.py page behind a "driving" row on the canopy page holds the 10 PARAMS
+  turn_release.off and a present=on voice merge pair Forge could flip; the pair went with voice merge,
+  Dec 9). New canopy_driving.py page behind a "driving" row on the canopy page holds the 10 PARAMS
   the big-UI Models/Steering pages hide from mici (QuietMode, lane turn, auto lane change, blinker pause,
   Lagd/steer delay, CameraOffset). Left for its own pass: MADS / EnforceTorqueControl / NNLC.
 
