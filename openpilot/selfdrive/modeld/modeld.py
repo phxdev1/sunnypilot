@@ -478,14 +478,9 @@ def main(demo=False):
           gps = (glat, glon, ghdg) if None not in (glat, glon, ghdg) else None
       _pos = modelv2_send.modelV2.position  # Canopy: route turn curvature shadow
       plan_xy = (list(_pos.x), list(_pos.y)) if len(_pos.x) else None
-      try:   # Canopy turn finish: the model's own yaw-rate estimate, rad/s, left positive
-        _yaw_rate = float(modelv2_send.modelV2.orientationRate.z[0]) if len(modelv2_send.modelV2.orientationRate.z) else None
-      except Exception:
-        _yaw_rate = None
       _dh_t0 = time.monotonic()
       DH.update(sm['carState'], sm['carControl'].latActive, lane_change_prob, left_edge, right_edge,
-                lane_info=lane_info, edges=edges, gps=gps, plan_xy=plan_xy,
-                yaw_rate=_yaw_rate)
+                lane_info=lane_info, edges=edges, gps=gps, plan_xy=plan_xy)
       _dh_ms = (time.monotonic() - _dh_t0) * 1000.
       if _dh_ms > 15. and time.monotonic() - getattr(DH, "_slow_logged", 0.) > 5.:
         DH._slow_logged = time.monotonic()   # Canopy, Dec 9: the desire step (Canopy hooks) ran long; a slow loop drops frames

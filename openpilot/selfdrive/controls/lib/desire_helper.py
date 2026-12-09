@@ -8,7 +8,6 @@ from openpilot.sunnypilot.canopy.voice_merge import VoiceMerge
 from openpilot.sunnypilot.canopy.blinker_intent import BlinkerIntent
 from openpilot.sunnypilot.canopy import params_file
 from openpilot.sunnypilot.canopy.route_turn import RouteTurn
-from openpilot.sunnypilot.canopy.turn_finish import TurnFinish
 
 LaneChangeState = log.LaneChangeState
 LaneChangeDirection = log.LaneChangeDirection
@@ -104,7 +103,6 @@ class DesireHelper:
       self.route_turn = RouteTurn()
     except Exception:
       self.route_turn = None
-    self.turn_finish = TurnFinish(DT_MDL)   # Canopy, Dec 9: end a turn desire once the car has come around
     self.enable_bsm = False  # set from has_bsm(CP) by modeld
     self.hold_side = ""      # Canopy: "right" while a held right blinker may keep going
     self._hold_read = 0
@@ -148,7 +146,7 @@ class DesireHelper:
     return self._blinker_hold[0] > 0, self._blinker_hold[1] > 0
 
   def update(self, carstate, lateral_active, lane_change_prob, left_edge_detected=False, right_edge_detected=False,
-            lane_info=None, edges=None, gps=None, plan_xy=None, yaw_rate=None):
+            lane_info=None, edges=None, gps=None, plan_xy=None):
     carstate = _HeldBlinkers(carstate, *self._hold_blinkers(carstate.leftBlinker, carstate.rightBlinker))
     if self.blinker_intent and edges and lane_info:
       try:
@@ -329,17 +327,5 @@ class DesireHelper:
           self.desire = log.Desire.laneChangeRight
       elif route is not None:
         self.desire = ROUTE_DESIRES[route]
-
-    # Canopy turn finish: a turn desire (blinker lane turn, route or habit lean) ends when the car has come around,
-    # not when the Leaf's slow-cancelling blinker finally goes off (Dec 9: held too long, into the opposite lane).
-    try:
-      side = 1 if self.desire == log.Desire.turnLeft else (-1 if self.desire == log.Desire.turnRight else 0)
-      any_source = bool(carstate.leftBlinker or carstate.rightBlinker) or \
-        self.lane_turn_direction != TurnDirection.none or route in ("turnLeft", "turnRight")
-      if self.turn_finish.update(side, yaw_rate, any_source) and side != 0:
-        self.desire = log.Desire.none
-        self.lane_turn_direction = TurnDirection.none
-    except Exception:
-      pass
 
     self.alc.update_state()
