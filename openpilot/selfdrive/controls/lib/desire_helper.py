@@ -9,6 +9,7 @@ from openpilot.sunnypilot.canopy.blinker_intent import BlinkerIntent
 from openpilot.sunnypilot.canopy import params_file
 from openpilot.sunnypilot.canopy.route_turn import RouteTurn
 from openpilot.sunnypilot.canopy.turn_finish import TurnFinish
+from openpilot.sunnypilot.canopy.turn_geometry import TurnGeometry
 
 LaneChangeState = log.LaneChangeState
 LaneChangeDirection = log.LaneChangeDirection
@@ -105,6 +106,10 @@ class DesireHelper:
     except Exception:
       self.route_turn = None
     self.turn_finish = TurnFinish(DT_MDL)   # Canopy, Dec 9: end a turn desire once the car has come around
+    try:
+      self.turn_geo = TurnGeometry()        # Canopy: how far round the turn goes (route, map, habit), for turn_finish
+    except Exception:
+      self.turn_geo = None
     self.enable_bsm = False  # set from has_bsm(CP) by modeld
     self.hold_side = ""      # Canopy: "right" while a held right blinker may keep going
     self._hold_read = 0
@@ -141,6 +146,20 @@ class DesireHelper:
 
   def _hold_allows(self, direction) -> bool:
     return self.hold_side == "right" and direction == LaneChangeDirection.right and self.hold_changes < MAX_HOLD_CHANGES
+
+  def _turn_target(self, side, gps):
+    """(degrees the turn starting now goes round, source) for turn_finish: turn_geometry with the route's maneuver
+    and Mark's habit exit heading from route_turn. Only reads what is already loaded; never raises."""
+    try:
+      if self.turn_geo is None or not gps or None in tuple(gps)[:3]:
+        return None
+      lat, lon, heading = (float(x) for x in tuple(gps)[:3])
+      rt = self.route_turn
+      route = rt.maneuver_turn() if rt is not None else None
+      habit = rt.habit_exit(side) if rt is not None else None
+      return self.turn_geo.target(lat, lon, heading, side, route=route, habit=habit)
+    except Exception:
+      return None
 
   def _hold_blinkers(self, left, right):
     for i, lit in enumerate((left, right)):
@@ -332,11 +351,17 @@ class DesireHelper:
 
     # Canopy turn finish: a turn desire (blinker lane turn, route or habit lean) ends when the car has come around,
     # not when the Leaf's slow-cancelling blinker finally goes off (Dec 9: held too long, into the opposite lane).
+    # How far round is the turn's own (turn_geometry), asked once as the turn starts; tiles load off this thread.
+    try:
+      if self.turn_geo is not None and gps and None not in tuple(gps)[:2]:
+        self.turn_geo.request(float(gps[0]), float(gps[1]))
+    except Exception:
+      pass
     try:
       side = 1 if self.desire == log.Desire.turnLeft else (-1 if self.desire == log.Desire.turnRight else 0)
       any_source = bool(carstate.leftBlinker or carstate.rightBlinker) or \
         self.lane_turn_direction != TurnDirection.none or route in ("turnLeft", "turnRight")
-      if self.turn_finish.update(side, yaw_rate, any_source) and side != 0:
+      if self.turn_finish.update(side, yaw_rate, any_source, target=lambda s: self._turn_target(s, gps)) and side != 0:
         self.desire = log.Desire.none
         self.lane_turn_direction = TurnDirection.none
     except Exception:

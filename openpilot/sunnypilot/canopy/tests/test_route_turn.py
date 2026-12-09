@@ -419,3 +419,13 @@ def test_match_written_with_setting_off(tmp_path, logged):
   d = Drive(RouteTurn(path=str(write_nav(tmp_path / "nav.json")), base_dir=str(tmp_path)))
   assert d.at(480.) is None and d.rt.why == "off"
   assert read_match(tmp_path)["along_m"] == pytest.approx(480.)
+
+
+@pytest.mark.parametrize("deg,want", [(90., 90.), (60., 60.), (150., 150.), (-120., -120.)])
+def test_maneuver_turn_is_the_routes_signed_heading_change(tmp_path, logged, deg, want):
+  rt = RouteTurn(path=str(write_bend(tmp_path / "nav.json", deg % 360.)), base_dir=str(tmp_path))
+  d = Drive(rt)
+  d.at(300.)
+  assert rt.maneuver_turn() is None, "not in the maneuver's window yet"
+  d.at(485., v=5.)
+  assert abs(rt.maneuver_turn() - want) < 1.0

@@ -111,6 +111,7 @@ MS_PER_MPH = 0.44704
 LEAD_BASE_S, LEAD_PER_90_S, LEAD_MIN_S, LEAD_MAX_S = 1.5, 2.0, 1.5, 4.5
 TURN_FROM_M, TURN_PAST_M = 20., 15.
 SHARP_M = 30.             # heading change: route bearing this far before the point vs this far after
+TURN_IN_M, TURN_OUT_M = 30., 40.   # maneuver_turn: in-bearing this far before the point, out-bearing this far after
 BEND_DEG = 25.            # a turn under this is a road bend the model follows already
 TURN_MAX_MS = 30. * MS_PER_MPH
 KEEP_FROM_M, KEEP_FROM_S, KEEP_PAST_M = 150., 6.0, 30.
@@ -288,6 +289,33 @@ class RouteTurn:
     if math.hypot(bx - ax, by - ay) < 1. or math.hypot(cx - bx, cy - by) < 1.:
       return None
     return _angle_diff(math.degrees(math.atan2(bx - ax, by - ay)), math.degrees(math.atan2(cx - bx, cy - by)))
+
+  def maneuver_turn(self):
+    """Signed heading change (clockwise positive) across the route maneuver whose window the car is in this frame:
+    route bearing over TURN_IN_M into its point vs TURN_OUT_M out of it. None with no such maneuver."""
+    try:
+      w = self._window
+      if w is None or w[0][0] != self.rid:
+        return None
+      i = self.steps[w[0][1]]["i"]
+      (ax, ay), (bx, by), (cx, cy) = self._at(self.cum[i] - TURN_IN_M), self.xy[i], self._at(self.cum[i] + TURN_OUT_M)
+      if math.hypot(bx - ax, by - ay) < 1. or math.hypot(cx - bx, cy - by) < 1.:
+        return None
+      b_in, b_out = math.degrees(math.atan2(bx - ax, by - ay)), math.degrees(math.atan2(cx - bx, cy - by))
+      return (b_out - b_in + 180.) % 360. - 180.
+    except Exception:
+      return None
+
+  def habit_exit(self, side):
+    """Mark's usual exit heading turning to side (+1 left, -1 right) at the intersection ahead, while no route is
+    active; else None."""
+    try:
+      t = self._habit
+      if t is None:
+        return None
+      return self.habits.exit_heading(t["key"], self._wall, "left" if side > 0 else "right")
+    except Exception:
+      return None
 
   def _proj(self, lat, lon):
     return (lon * self._m_lon, (lat - self._lat0) * M_PER_DEG_LAT)

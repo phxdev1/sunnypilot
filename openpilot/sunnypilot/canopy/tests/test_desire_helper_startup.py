@@ -85,3 +85,31 @@ def test_a_blinker_turn_ends_when_the_car_has_come_around(desire_helper_cls):
   first_none = desires.index(log.Desire.none)
   assert 2.5 <= first_none * 0.05 <= 3.5          # 75 deg at 25 deg/s, not "until the blinker cancels"
   assert all(x == log.Desire.none for x in desires[first_none:])   # blinker still on: stays off
+
+
+def test_a_map_turn_of_120_holds_the_desire_until_the_car_points_down_the_exit(desire_helper_cls):
+  """Mark, Dec 9: "Not every turn is 90 degrees." The map's exit road sizes the turn, not a fixed 75 deg."""
+  import math
+  from types import SimpleNamespace
+  from openpilot.cereal import log
+  d = desire_helper_cls()
+  assert d.turn_geo is not None
+  asked = []
+  d.turn_geo.target = lambda lat, lon, hdg, side, route=None, habit=None: asked.append((lat, side)) or (120.0, "map")
+  d.lane_turn_controller.enabled = True
+  d.lane_turn_controller.lane_turn_value = 20.0 * 0.44704
+  d.lane_turn_controller.read_params = lambda: None
+  d.lane_turn_controller.update_params = lambda: None
+
+  def cs():
+    return SimpleNamespace(vEgo=4.0, leftBlinker=False, rightBlinker=True, leftBlindspot=False, rightBlindspot=False,
+                           steeringPressed=False, steeringTorque=0.0, steeringAngleDeg=-120.0, brakePressed=False,
+                           gasPressed=False, standstill=False)
+
+  desires = []
+  for _ in range(int(8.0 / 0.05)):
+    d.update(cs(), True, 0.0, gps=(33.4, -111.9, 0.0), yaw_rate=math.radians(-25.0))
+    desires.append(d.desire)
+  first_none = desires.index(log.Desire.none)
+  assert 4.2 <= first_none * 0.05 <= 4.8          # 112 deg at 25 deg/s
+  assert asked == [(33.4, -1)] and d.turn_finish.source == "map"

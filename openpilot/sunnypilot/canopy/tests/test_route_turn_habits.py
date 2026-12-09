@@ -171,3 +171,14 @@ def test_lane_change_and_same_blinker(tmp_path, logged):
   assert d.at(85., car=cs(right=True)) is None and rt.why == "blinker"
   d.now += 0.05
   assert rt.update(cs(), (*ll(86.), 0.), 8., True, now=d.now, wall=WALL) is None and rt.why == "lane_change"
+
+
+def test_exit_heading_for_the_side_turned(tmp_path):
+  p = write_habits(tmp_path / "h.json", {"k": key(0., [{"ctx": "*", "dir": "left", "p": 0.9, "exit_hdg": 250}]),
+                                         "old": key(0., [{"ctx": "*", "dir": "right", "p": 0.9}], east=900.)})
+  h = habits.Habits(str(p))
+  h.refresh(0.)
+  assert h.exit_heading("k", WALL, "left") == 250.
+  assert h.exit_heading("k", WALL, "right") is None
+  assert h.exit_heading("old", WALL, "right") is None, "a file from before exit_hdg"
+  assert h.exit_heading("nope", WALL, "left") is None

@@ -142,6 +142,24 @@ class Habits:
         return k
     return None
 
+  def exit_heading(self, key, wall, direction):
+    """The heading Mark usually leaves key on when he turns `direction` ("left"/"right") in the current context
+    (the most specific prediction for that direction carrying one), else None. Any p: turn_finish only sizes a
+    turn the car is already making with it."""
+    e = self.keys.get(key)
+    if e is None:
+      return None
+    tod, day = context(wall)
+    by = {x.get("ctx"): x for x in e["pred"] if isinstance(x, dict)}
+    for ctx in (f"{tod}|{day}|{self.prev(key) or '-'}", f"{tod}|{day}", "*"):
+      x = by.get(ctx)
+      if x is not None and x.get("dir") == direction and x.get("exit_hdg") is not None:
+        try:
+          return float(x["exit_hdg"]) % 360.
+        except (TypeError, ValueError):
+          return None
+    return None
+
   def predict(self, key, wall):
     """(dir, p, ctx) for key in the current context when it is a left or right at MIN_P, else None."""
     e = self.keys.get(key)
