@@ -48,7 +48,7 @@ Openpilot params already on the device: LaneTurnDesire, LaneTurnValue, AutoLaneC
 BlinkerPauseLateralControl, BlinkerMinLateralControlSpeed, BlinkerLateralReengageDelay, QuietMode.
 Forge-side (not on the comma): /opt/leaf-can/ci/LIVE_ENABLED, /opt/leaf-can/lookahead-comma/PUSH_ENABLED.
 Map/data files (not settings, not on the page): traffic_signals, ramp_meters, lane_drops,
-onramp_merges, trouble_spots, handback_corners, hold_targets, blinker_hints.
+onramp_merges, trouble_spots, hold_targets, blinker_hints.
 
 ## Plan
 1. canopy/settings_store.py: one registry of switches with get/set, atomic writes, stock default on

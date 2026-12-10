@@ -24,7 +24,6 @@ from openpilot.sunnypilot.canopy.parking import Parking
 from openpilot.sunnypilot.canopy.auto_resume import AutoResumeShadow
 from openpilot.sunnypilot.canopy.lane_hold import LaneHold
 from openpilot.sunnypilot.canopy.trouble_spot import TroubleSpots
-from openpilot.sunnypilot.canopy.corner_judge import CornerJudge
 from openpilot.sunnypilot.canopy.curve_regen import CurveRegen
 from openpilot.common.swaglog import cloudlog
 
@@ -48,7 +47,6 @@ class LongitudinalPlannerSP:
     self.parking = Parking()
     self.auto_resume = AutoResumeShadow()
     self.trouble = TroubleSpots()
-    self.corner = CornerJudge()
     self.curve_regen = CurveRegen()
     self.accel_boost_sp = AccelBoostSP()
     self.openpilot_longitudinal = CP.openpilotLongitudinalControl
@@ -170,21 +168,9 @@ class LongitudinalPlannerSP:
     except Exception:
       cloudlog.exception("canopy trouble spot failed")
 
-    # Canopy: corner judge. Signaled turns steer through; at a learned hand-back corner it cues
-    # "Your turn" and pauses steering for that turn only (controlsd_ext reads the hand-back file).
-    try:
-      if self.corner.update(sm[self.resolver._gps_location_service], CS, v_ego, bool(sm['carControl'].latActive)):
-        self.events_sp.add(custom.OnroadEventSP.EventName.canopyCornerHandBack)
-      if self.corner.last_fire:
-        cloudlog.event("canopy_corner_handback", **self.corner.last_fire)
-      if self.corner.last_end:
-        cloudlog.event("canopy_corner_handback_end", **self.corner.last_end)
-    except Exception:
-      cloudlog.exception("canopy corner judge failed")
-
     # Canopy: curve regen, SHADOW ONLY. Plans set speed down or a cruise cancel (e-Pedal regen) for the
     # curve ahead and checks every cancel's regen; logs and publishes, its outputs are not read yet.
-    # Its two warnings do sound: can't make this curve (once per curve) and e-Pedal off (once per drive).
+    # e-Pedal off sounds (once per drive); can't make this curve is logged only.
     try:
       self.curve_regen.update_sm(sm, v_cruise_cluster)
       if self.curve_regen.last_check:
@@ -195,7 +181,8 @@ class LongitudinalPlannerSP:
         self.events_sp.add(custom.OnroadEventSP.EventName.canopyRegenOff)
       if self.curve_regen.warn_chime:
         self.curve_regen.warn_chime = False
-        self.events_sp.add(custom.OnroadEventSP.EventName.canopyCurveWarn)
+        # muted while shadow (Mark, Dec 10): re-enable canopyCurveWarn when curve_regen goes live
+        cloudlog.event("canopy_curve_warn_shadow")
     except Exception:
       cloudlog.exception("canopy curve regen failed")
 
