@@ -12,6 +12,8 @@ import time
 import urllib.request
 import math
 
+from openpilot.sunnypilot.canopy.threads import demote_current_thread
+
 GATES_PATH = "/data/canopy/gates.json"
 DEMOTED_PATH = "/data/canopy/gates_demoted.json"
 
@@ -244,6 +246,7 @@ class Gates:
     if furl and lat is not None and lon is not None and unix is not None:
       def _th():
         nonlocal weather
+        demote_current_thread()
         weather = _fetch_weather(furl)
       t = threading.Thread(target=_th, daemon=True)
       t.start()

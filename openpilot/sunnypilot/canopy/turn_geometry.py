@@ -25,6 +25,8 @@ import os
 import threading
 import time
 
+from openpilot.sunnypilot.canopy.threads import demote_current_thread
+
 GEO_DIR = "/data/canopy/turn_geo"
 MAX_TILES = 9
 AHEAD_M = 35.
@@ -145,6 +147,7 @@ class TurnGeometry:
       self._thread.start()
 
   def _run(self):
+    demote_current_thread()
     while True:
       self._wake.wait()
       self._wake.clear()

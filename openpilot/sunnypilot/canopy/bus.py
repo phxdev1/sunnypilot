@@ -26,6 +26,8 @@ import threading
 import time
 import urllib.request
 
+from openpilot.sunnypilot.canopy.threads import demote_current_thread
+
 BUS_URL = os.environ.get("CANOPY_BUS_URL", "https://forge.mpvt.io/canopy/bus/publish")
 # The comma's tailscale is userspace with no proxy listener, so it cannot dial a 100.x address by
 # itself. When the device grows --outbound-http-proxy-listen (or a socks5 server), point these at it
@@ -179,6 +181,7 @@ class Bus:
     threading.Thread(target=self._run, daemon=True, name="canopy-bus").start()
 
   def _run(self):
+    demote_current_thread()
     step = 0
     while True:
       self.heartbeat()

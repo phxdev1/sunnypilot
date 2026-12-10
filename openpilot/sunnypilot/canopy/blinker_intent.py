@@ -16,6 +16,8 @@ import threading
 import time
 from collections import deque
 
+from openpilot.sunnypilot.canopy.threads import demote_current_thread
+
 try:
   from openpilot.sunnypilot.canopy.decision_log import log_decision as _log_decision
 except Exception:
@@ -166,7 +168,10 @@ class BlinkerIntent:
       try:
         from openpilot.sunnypilot.canopy.gates import Gates
         g = Gates()
-        threading.Thread(target=g.snapshot, daemon=True).start()
+        def snap():
+          demote_current_thread()
+          g.snapshot()
+        threading.Thread(target=snap, daemon=True).start()
         self.gates = g
       except Exception:
         self.gates = None

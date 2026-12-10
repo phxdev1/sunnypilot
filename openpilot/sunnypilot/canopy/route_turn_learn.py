@@ -20,6 +20,8 @@ import json
 import math
 import os
 
+from openpilot.sunnypilot.canopy.threads import demote_current_thread
+
 PASSES_PATH = "/data/canopy/route_turn_passes.jsonl"
 LEARNED_PATH = "/data/canopy/route_turn_learned.json"
 PASSES_MAX_BYTES = 2 * 1024 * 1024
@@ -101,6 +103,7 @@ def background(fn, *args):
     _Q = queue.Queue(maxsize=256)
 
     def run():
+      demote_current_thread()
       while True:
         f, a = _Q.get()
         try:
