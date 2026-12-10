@@ -7,7 +7,9 @@ frame.
 
 The file /data/canopy/assist_level holds one integer level, 1..5, which maps to 1.0..2.0 Nm of
 LKAS torque; no file means level 1 (stock). Levels above stock are only applied below MAX_MPH,
-since more torque at road speed is a hand-fight. If the EPS reports a temperature fault while
+since more torque at road speed is a hand-fight. The panda (opendbc nissan.h, Leaf only) blocks any
+LKAS message above 1 Nm once the car reaches PANDA_LOW_SPEED_MPH, so MAX_MPH sits below that: Python
+drops to stock first and the panda never has to reject a frame. If the EPS reports a temperature fault while
 lateral is active and we were pulling harder than stock, we latch back to stock for the rest of
 the drive: a hot motor is not a place to keep leaning on.
 """
@@ -25,7 +27,9 @@ STOCK_NM = 1.0
 MAX_NM = 2.0
 LEVEL_MIN = 1
 LEVEL_MAX = 5
-MAX_MPH = 20.0
+MAX_MPH = 18.0  # Mark, Dec 9: margin under the panda's 20 mph
+PANDA_LOW_SPEED_MPH = 20.0  # opendbc nissan.h: above-stock LKAS torque only below this
+PANDA_MAX_NM = 2.0  # opendbc nissan.h: the Leaf's low-speed LKAS MAX_TORQUE cap
 MPH_TO_MS = 0.44704
 READ_EVERY = 100  # frames between cfg reads, ~1 s at 100 Hz
 

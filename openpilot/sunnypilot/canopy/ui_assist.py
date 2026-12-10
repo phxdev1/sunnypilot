@@ -9,7 +9,7 @@ from openpilot.system.ui.sunnypilot.widgets.list_view import ListItemSP
 from openpilot.system.ui.sunnypilot.widgets.option_control import OptionControlSP
 
 TITLE = "Assist Strength"
-DESCRIPTION = ("How hard the steering assist pushes below 20 mph. 1 is stock. "
+DESCRIPTION = ("How hard the steering assist pushes below 18 mph. 1 is stock. "
                "If the steering faults, it drops back to 1 for the rest of the drive.")
 
 
