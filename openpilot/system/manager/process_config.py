@@ -76,6 +76,11 @@ def sentry_watch(started: bool, params: Params, CP: car.CarParams) -> bool:
   # params_keys.h is compiled)
   return (not started) and os.path.exists("/data/canopy/sentry/watching")
 
+def canopy_live(started: bool, params: Params, CP: car.CarParams) -> bool:
+  # Canopy road view (canopy/livevideo.py LIVE_FLAG): its own gate, so webrtcd's teardown of an IsLiveStreaming nobody
+  # connected to (commaai #39526) cannot stop the encoder under a head unit. Onroad only: a flag left by a killed hudd is inert
+  return started and os.path.exists("/data/canopy/live/watching")
+
 def use_copyparty(started, params, CP: car.CarParams) -> bool:
   return bool(params.get_bool("EnableCopyparty"))
 
@@ -119,7 +124,7 @@ procs = [
 
   NativeProcess("loggerd", "openpilot/system/loggerd", ["./loggerd"], logging),
   NativeProcess("encoderd", "openpilot/system/loggerd", ["./encoderd"], only_onroad),
-  NativeProcess("stream_encoderd", "openpilot/system/loggerd", ["./encoderd", "--stream"], or_(livestream, notcar)),
+  NativeProcess("stream_encoderd", "openpilot/system/loggerd", ["./encoderd", "--stream"], or_(livestream, notcar, canopy_live)),
   PythonProcess("logmessaged", "openpilot.system.logmessaged", always_run),
 
   NativeProcess("camerad", "openpilot/system/camerad", ["./camerad"], or_(driverview, or_(livestream, sentry_watch)), enabled=not WEBCAM),

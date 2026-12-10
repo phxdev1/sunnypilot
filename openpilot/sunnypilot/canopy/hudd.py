@@ -1274,7 +1274,7 @@ def main():
   try:
     srv.serve_forever()
   finally:
-    _live_video().shutdown()   # Dec 7: never leave IsLiveStreaming set behind a hudd that is gone
+    _live_video().shutdown()   # Dec 7: never leave the live encoder on (livevideo.LIVE_FLAG) behind a hudd that is gone
 
 
 if __name__ == "__main__":

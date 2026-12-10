@@ -1,4 +1,14 @@
+import pytest
+
+from openpilot.sunnypilot.canopy import stream_guard as sg
 from openpilot.sunnypilot.canopy.stream_guard import StreamGuard
+
+
+@pytest.fixture(autouse=True)
+def live_flag(tmp_path, monkeypatch):
+  flag = tmp_path / "watching"
+  monkeypatch.setattr(sg, "LIVE_FLAG", str(flag))
+  return flag
 
 
 class FakeParams:
@@ -97,3 +107,29 @@ def test_a_params_failure_never_raises():
   g.tick(True)
   g.tick(False)
   assert g.tick(False) is False
+
+
+def test_a_flag_left_from_before_is_removed_when_the_manager_starts(live_flag):
+  live_flag.write_text("")
+  StreamGuard(FakeParams(), clock=Clock())
+  assert not live_flag.exists()
+
+
+def test_the_road_view_flag_goes_when_the_car_turns_off(live_flag):
+  p, c = FakeParams(), Clock()
+  g = StreamGuard(p, clock=c)
+  assert g.tick(True) is False
+  live_flag.write_text("")              # hudd was killed while a head unit watched
+  assert g.tick(False) is False and live_flag.exists()   # the transition loop only arms
+  assert g.tick(False) is True and not live_flag.exists()
+
+
+def test_the_road_view_flag_goes_even_while_sentry_watches(live_flag):
+  p, c = FakeParams(known=("IsLiveStreaming", "LivestreamRequestKeyframe", "LivestreamEncoderBitrate", "SentryActive")), Clock()
+  g = StreamGuard(p, clock=c)
+  g.tick(True)
+  live_flag.write_text("")
+  p.put_bool("SentryActive", True)
+  g.tick(False)
+  g.tick(False)
+  assert not live_flag.exists()   # Sentry runs camerad on its own gate, the road view flag is never its

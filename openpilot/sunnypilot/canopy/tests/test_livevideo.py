@@ -1,4 +1,18 @@
+import re
+from pathlib import Path
+
+import pytest
+
 from openpilot.sunnypilot.canopy import livevideo as lv
+
+DEFAULT_FLAG = lv.LIVE_FLAG   # before the fixture points it at tmp_path
+
+
+@pytest.fixture(autouse=True)
+def live_flag(tmp_path, monkeypatch):
+  flag = tmp_path / "live" / "watching"
+  monkeypatch.setattr(lv, "LIVE_FLAG", str(flag))
+  return flag
 
 
 class FakeParams:
@@ -112,7 +126,7 @@ def test_stream_drops_to_the_next_keyframe_when_far_behind():
   assert sent[:2] == [b"K0", b"K1"]
 
 
-def test_live_video_turns_the_encoder_on_and_off():
+def test_live_video_turns_the_encoder_on_and_off(live_flag):
   p = FakeParams()
 
   class Sock:
@@ -124,12 +138,14 @@ def test_live_video_turns_the_encoder_on_and_off():
   clock["t"] = 0.0
   v.start()
   assert p.d.get("LivestreamRequestKeyframe") is True
+  assert live_flag.exists()
   clock["t"] = 5.0
   v._thread.join(2)
-  assert p.d.get("IsLiveStreaming") is False
+  assert not live_flag.exists()
+  assert "IsLiveStreaming" not in p.d   # Dec 10: never this param, webrtcd clears it when no WebRTC peer connects
 
 
-def test_live_video_leaves_a_stream_it_did_not_start():
+def test_live_video_leaves_a_stream_it_did_not_start(live_flag):
   p = FakeParams()
   p.d["IsLiveStreaming"] = True   # comma connect is already watching
 
@@ -140,9 +156,11 @@ def test_live_video_leaves_a_stream_it_did_not_start():
   clock = {"t": 0.0}
   v = lv.LiveVideo(params=p, sub_factory=Sock, clock=lambda: clock["t"], idle_s=0.0)
   v.start()
+  assert live_flag.exists()                    # our own gate too, so comma connect leaving cannot stop our viewer
+  assert "LivestreamEncoderBitrate" not in p.d  # comma connect's bitrate is left alone
   clock["t"] = 5.0
   v._thread.join(2)
-  assert p.d["IsLiveStreaming"] is True
+  assert p.d["IsLiveStreaming"] is True and not live_flag.exists()
 
 
 def test_a_keyframe_request_is_cleared_when_the_keyframe_comes():
@@ -182,18 +200,18 @@ class _QuietSock:
     return None
 
 
-def test_shutdown_clears_param_and_blocks_restart():
+def test_shutdown_clears_flag_and_blocks_restart(live_flag):
   p = FakeParams()
   v = lv.LiveVideo(params=p, sub_factory=_QuietSock)
   v.start()
-  assert p.get_bool("IsLiveStreaming")
+  assert live_flag.exists()
   t = v._thread
   v.shutdown()
-  assert not p.get_bool("IsLiveStreaming")
+  assert not live_flag.exists()
   t.join(2)
   assert not t.is_alive()
   v.start()   # a late keepalive cannot turn it back on
-  assert not p.get_bool("IsLiveStreaming") and v._thread is None
+  assert not live_flag.exists() and v._thread is None
 
 
 def test_shutdown_leaves_someone_elses_stream_alone():
@@ -212,3 +230,22 @@ def test_shutdown_twice_is_harmless():
   v.start()
   v.shutdown()
   assert not p.get_bool("IsLiveStreaming")
+
+
+def test_webrtcd_teardown_cannot_stop_our_encoder(live_flag):
+  """Upstream webrtcd (commaai #39526) sets IsLiveStreaming False 30 s after it starts when no WebRTC peer connected.
+  Our viewer is gated on the flag, so that write leaves it running."""
+  p = FakeParams()
+  v = lv.LiveVideo(params=p, sub_factory=_QuietSock)
+  v.start()
+  p.put_bool("IsLiveStreaming", False)   # webrtcd's teardown
+  v.start()                              # the next keepalive
+  assert live_flag.exists() and v._thread is not None
+  v.shutdown()
+
+
+def test_process_config_gates_the_encoder_on_our_flag():
+  src = (Path(__file__).resolve().parents[4] / "openpilot/system/manager/process_config.py").read_text()
+  gate = re.search(r"def canopy_live\(.*?\n  return (.*?)\n", src, re.S)
+  assert gate and gate.group(1) == f'started and os.path.exists("{DEFAULT_FLAG}")'
+  assert re.search(r'NativeProcess\("stream_encoderd".*canopy_live', src)
