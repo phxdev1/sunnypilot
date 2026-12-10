@@ -12,7 +12,7 @@ import os
 import random
 import time
 
-import pyray as rl
+import raylib_nb as rl
 
 from openpilot.common.hardware import HARDWARE
 from openpilot.common.params import Params

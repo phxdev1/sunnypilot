@@ -119,6 +119,8 @@ class DesireHelper:
       self.route_turn.lanes = getattr(self.blinker_intent, "lanes_now", None)
     self._intent_go = False        # Canopy: blinker_intent said lane change, gate live: no nudge needed
     self._intent_frames = 0        # Canopy: model frames in preLaneChange under this blinker, for the intent delay
+    self.turn_frames = 0
+    self.turn_repulse = 98
 
   @staticmethod
   def get_lane_change_direction(CS):
@@ -311,9 +313,13 @@ class DesireHelper:
         route = self.route_turn.update(carstate, gps, v_ego, changing, plan_xy=plan_xy)
       except Exception:
         route = None  # Canopy: a route_turn fault never takes the frame down; the model drives on without the lean
+    turn_wanted = log.Desire.none
     if self.lane_turn_direction != TurnDirection.none:
-      self.desire = TURN_DESIRES[self.lane_turn_direction]
+      self.turn_frames += 1
+      turn_wanted = TURN_DESIRES[self.lane_turn_direction]
+      self.desire = turn_wanted if self.turn_frames % self.turn_repulse else log.Desire.none
     else:
+      self.turn_frames = 0
       self.desire = log.Desire.none
       if self.lane_change_state == LaneChangeState.laneChangeStarting:
         if self.lane_change_direction == LaneChangeDirection.left:
@@ -332,7 +338,9 @@ class DesireHelper:
     except Exception:
       pass
     try:
-      side = 1 if self.desire == log.Desire.turnLeft else (-1 if self.desire == log.Desire.turnRight else 0)
+      # judged on the turn asked for: upstream's one-frame repulse gap must not restart the turn's rotation count
+      asked = turn_wanted if turn_wanted != log.Desire.none else self.desire
+      side = 1 if asked == log.Desire.turnLeft else (-1 if asked == log.Desire.turnRight else 0)
       any_source = bool(carstate.leftBlinker or carstate.rightBlinker) or \
         self.lane_turn_direction != TurnDirection.none or route in ("turnLeft", "turnRight")
       if self.turn_finish.update(side, yaw_rate, any_source, target=lambda s: self._turn_target(s, gps)) and side != 0:

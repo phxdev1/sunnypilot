@@ -10,10 +10,10 @@ import os
 import time
 
 import numpy as np
-import pyray as rl
+import raylib_nb as rl
 
 from openpilot.sunnypilot.canopy import banner
-from openpilot.system.ui.lib.shader_polygon import draw_polygon
+from openpilot.system.ui.lib.polygon import draw_polygon
 
 LIVE = os.path.join(banner.BANNER_DIR, "parking_live.json")
 CHECK_S = 0.5

@@ -8,7 +8,7 @@ The state file is checked twice a second, read only when it changed.
 """
 from pathlib import Path
 
-import pyray as rl
+import raylib_nb as rl
 
 from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.sunnypilot.canopy import banner
@@ -42,7 +42,7 @@ class CanopyBanner(Widget):
     super().__init__()
     self._font = gui_app.font(FontWeight.SEMI_BOLD)
     if WICK.exists():
-      font = rl.load_font_ex(WICK.as_posix(), FONT_SIZE * 2, rl.ffi.NULL, 0)
+      font = rl.load_font_ex(WICK.as_posix(), FONT_SIZE * 2, None, 0)
       if font.texture.id != 0:
         rl.set_texture_filter(font.texture, rl.TextureFilter.TEXTURE_FILTER_BILINEAR)
         self._font = font
@@ -107,8 +107,7 @@ class CanopyBanner(Widget):
         a0 = i * step
         rl.draw_ring(rl.Vector2(cx, cy), DOT_R - 2, DOT_R + 0.5, a0, a0 + step * share, 6, fade(ring))
     else:
-      rl.draw_circle_lines(int(cx), int(cy), DOT_R, fade(ring))
-      rl.draw_circle_lines(int(cx), int(cy), DOT_R - 1, fade(ring))
+      rl.draw_ring(rl.Vector2(cx, cy), DOT_R - 1.5, DOT_R + 0.5, 0, 360, 32, fade(ring))
     rl.draw_circle(int(cx), int(cy), DOT_R - 4, fade(rl.Color(ring.r, ring.g, ring.b, 90)))
     tx = cx + DOT_R + DOT_GAP
     rl.draw_text_ex(self._font, text, rl.Vector2(tx, cy - size / 2), size, 0, fade(TEXT))

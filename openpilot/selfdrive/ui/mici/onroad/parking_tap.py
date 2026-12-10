@@ -8,7 +8,7 @@ follows. Tapping again while Parking Mode is on ends it.
 It is shown onroad, up to SHOW_MAX_MPH: above that there is nothing to park, and a button that
 silently does nothing is worse than no button. It steps aside for a real openpilot alert.
 """
-import pyray as rl
+import raylib_nb as rl
 
 from openpilot.selfdrive.ui.mici.onroad.canopy_mode import CanopyMode
 from openpilot.selfdrive.ui.ui_state import ui_state

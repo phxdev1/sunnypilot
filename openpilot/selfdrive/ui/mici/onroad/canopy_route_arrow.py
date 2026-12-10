@@ -8,7 +8,7 @@ route turn is off, since route turn then writes none. Checked twice a second.
 import math
 import time
 
-import pyray as rl
+import raylib_nb as rl
 
 from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.sunnypilot.canopy import route_turn
@@ -86,7 +86,7 @@ class CanopyRouteArrow(Widget):
     tip = rl.Vector2(end.x + ux * HEAD, end.y + uy * HEAD)
     p1 = rl.Vector2(end.x - uy * HEAD, end.y + ux * HEAD)
     p2 = rl.Vector2(end.x + uy * HEAD, end.y - ux * HEAD)
-    rl.draw_triangle(tip, p1, p2, fade(INK))  # raylib draws one winding only: give it both
-    rl.draw_triangle(tip, p2, p1, fade(INK))
+    rl.draw_triangle_fan([tip, p1, p2], 3, fade(INK))  # raylib draws one winding only: give it both
+    rl.draw_triangle_fan([tip, p2, p1], 3, fade(INK))
 
     rl.draw_text_ex(self._font, text, rl.Vector2(x + (w - tw) / 2, y + SIZE - 2), FONT_SIZE, 0, fade(SOFT))

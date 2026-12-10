@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import pyray as rl
+import raylib_nb as rl
 import select
 import sys
 from pathlib import Path
@@ -25,7 +25,7 @@ DEGREES_PER_SECOND = 360.0  # one full rotation per second
 MARGIN_H = 100
 FONT_SIZE = 96
 LINE_HEIGHT = 104
-DARKGRAY = (55, 55, 55, 255)
+DARKGRAY = rl.Color(55, 55, 55, 255)
 
 # Canopy boot lockup: animated leaf on the left, "Canopy" and a tagline that changes every start on the right
 CANOPY_FRAMES = 24  # lane dashes flow down the leaf's road
@@ -82,7 +82,7 @@ class Spinner(Widget):
     self._tag_font = gui_app.font()
     wick = CANOPY_DIR / "Wick-Regular.ttf"
     if wick.exists():
-      font = rl.load_font_ex(wick.as_posix(), int(TAGLINE_SIZE * 3), rl.ffi.NULL, 0)
+      font = rl.load_font_ex(wick.as_posix(), int(TAGLINE_SIZE * 3), None, 0)
       if font.texture.id != 0:
         rl.set_texture_filter(font.texture, rl.TextureFilter.TEXTURE_FILTER_BILINEAR)
         self._tag_font = font
