@@ -21,8 +21,9 @@ layouts under selfdrive/ui/sunnypilot/layouts/settings/ (e.g. Settings > Steerin
 Mark's comma.
 
 ## Ownership
-- Assist strength logic (assist_torque.py, card.py hook, /data/canopy/assist_level, read_level and
-  write_level) belongs to the left turn thread. This page only calls read_level/write_level.
+- Boost logic (boost.py, card.py hook, /data/canopy/boost_level, read_level and write_level) belongs to
+  the turn thread. This page only calls read_level/write_level. Boost was "Assist strength" until Dec 10;
+  /data/canopy/assist_level is still read when boost_level is absent, and the head unit gets both keys.
 - Gates flip automatically ("Fully automatic, but visible"): the page shows gate status read-only.
 
 ## Switch inventory (Nov 27, comma at 3f36f05)
@@ -37,7 +38,8 @@ On/off flag files in /data/canopy (no file = default):
 - curve_regen_off: curve regen, set speed down or a cruise cancel (e-Pedal regen) for curves ahead (Dec 8).
   Default on; control. Shadow: its gate "curve_regen" in gates.json starts closed, closed = log only.
 Values:
-- assist_level: assist strength 1-5 (1 = stock 1.0 Nm, 5 = 2.0 Nm, under 20 mph). Default 1.
+- boost_level (older name assist_level): Boost 1-5 (1 = stock 1.0 Nm, 5 = 2.0 Nm), only on the way into
+  a known turn under 18 mph (canopy/boost.py). Default 1.
 - gates.json "params": lane change auto 50 mph / nudge 25 / lane turn max 19, trouble spot heads-up 9 s / 50 m / 2 passes, lead bar 0.8, Zia quiet 5 s.
   Written by Forge (gate thread); read-only on the page.
 - params_in_use.json: what the comma actually used last drive. Read-only.

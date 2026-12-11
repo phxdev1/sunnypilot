@@ -1,17 +1,13 @@
-"""Tests for canopy/settings_store.py: flag files, gate/gate params views, garage row, assist level."""
+"""Tests for canopy/settings_store.py: flag files, gate/gate params views, garage row, Boost level."""
 import json
 
 import pytest
 
 from openpilot.sunnypilot.canopy import settings_store
-try:
-  from openpilot.sunnypilot.canopy import assist_torque
-except ImportError:   # assist strength lives on its own branch until it ships
-  assist_torque = None
-needs_assist = pytest.mark.skipif(assist_torque is None, reason="assist_torque not in this build")
+from openpilot.sunnypilot.canopy import boost
 from openpilot.sunnypilot.canopy.settings_store import (FLAGS, PARAMS, FlagSwitch, choice_index, flag,
                                                        gate_summary, garage_summary, param, read_json,
-                                                       read_param, set_assist_level, tuned_values, write_param)
+                                                       read_param, set_boost_level, tuned_values, write_param)
 
 
 def write_json(base, name, obj):
@@ -167,31 +163,28 @@ def test_garage_summary_missing_is_empty(tmp_path):
   assert garage_summary(str(tmp_path)) == ""
 
 
-# ---- assist strength ----
+# ---- Boost ----
 
-@needs_assist
-def test_assist_level_reads_assist_torque(tmp_path, monkeypatch):
-  monkeypatch.setattr(assist_torque, "read_level", lambda: 3)
-  assert settings_store.assist_level() == 3
+def test_boost_level_reads_boost(tmp_path, monkeypatch):
+  monkeypatch.setattr(boost, "read_level", lambda: 3)
+  assert settings_store.boost_level() == 3
 
 
-@needs_assist
-def test_assist_level_falls_back_to_one(monkeypatch):
+def test_boost_level_falls_back_to_one(monkeypatch):
   def boom():
     raise RuntimeError("no card")
-  monkeypatch.setattr(assist_torque, "read_level", boom)
-  assert settings_store.assist_level() == 1
+  monkeypatch.setattr(boost, "read_level", boom)
+  assert settings_store.boost_level() == 1
 
 
-@needs_assist
-def test_set_assist_level_writes_and_validates(monkeypatch):
+def test_set_boost_level_writes_and_validates(monkeypatch):
   seen = []
-  monkeypatch.setattr(assist_torque, "write_level", lambda level: seen.append(level))
-  set_assist_level(4)
+  monkeypatch.setattr(boost, "write_level", lambda level: seen.append(level))
+  set_boost_level(4)
   assert seen == [4]
   for bad in (0, 6, -1, "high"):
     with pytest.raises(ValueError):
-      set_assist_level(bad)
+      set_boost_level(bad)
   assert seen == [4]
 
 

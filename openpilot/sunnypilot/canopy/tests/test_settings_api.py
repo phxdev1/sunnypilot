@@ -37,18 +37,18 @@ class FakeParams:
 
 
 def test_snapshot_lists_switches_without_the_feed_itself(tmp_path):
-  snap = settings_api.snapshot(FakeParams(), base_dir=str(tmp_path), assist=False)
+  snap = settings_api.snapshot(FakeParams(), base_dir=str(tmp_path), boost=False)
   keys = [f["key"] for f in snap["flags"]]
   assert "hud" not in keys                       # turning it off would cut the screen that asks
   assert "look_ahead" in keys and "turn_release" in keys
   assert {p["name"] for p in snap["params"]} == {p.name for p in settings_store.PARAMS}
   auto = next(p for p in snap["params"] if p["name"] == "AutoLaneChangeTimer")
   assert auto["labels"][0] == "off" and len(auto["labels"]) == len(auto["values"])
-  assert "assist" not in snap
+  assert "boost" not in snap and "assist" not in snap
 
 
 def test_snapshot_leaves_out_params_this_openpilot_lacks(tmp_path):
-  snap = settings_api.snapshot(FakeParams(known={"QuietMode"}), base_dir=str(tmp_path), assist=False)
+  snap = settings_api.snapshot(FakeParams(known={"QuietMode"}), base_dir=str(tmp_path), boost=False)
   assert [p["name"] for p in snap["params"]] == ["QuietMode"]
 
 

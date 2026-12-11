@@ -9,6 +9,7 @@ from openpilot.sunnypilot.canopy import params_file
 from openpilot.sunnypilot.canopy.route_turn import RouteTurn
 from openpilot.sunnypilot.canopy.turn_finish import TurnFinish
 from openpilot.sunnypilot.canopy.turn_geometry import TurnGeometry
+from openpilot.sunnypilot.canopy.turn_phase import TurnPhaseWriter
 
 LaneChangeState = log.LaneChangeState
 LaneChangeDirection = log.LaneChangeDirection
@@ -103,6 +104,10 @@ class DesireHelper:
       self.turn_geo = TurnGeometry()        # Canopy: how far round the turn goes (route, map, habit), for turn_finish
     except Exception:
       self.turn_geo = None
+    try:
+      self.turn_phase = TurnPhaseWriter()   # Canopy: the turn's phase for Boost in card
+    except Exception:
+      self.turn_phase = None
     self.enable_bsm = False  # set from has_bsm(CP) by modeld
     self.hold_side = ""      # Canopy: "right" while a held right blinker may keep going
     self._hold_read = 0
@@ -335,9 +340,18 @@ class DesireHelper:
       side = 1 if self.desire == log.Desire.turnLeft else (-1 if self.desire == log.Desire.turnRight else 0)
       any_source = bool(carstate.leftBlinker or carstate.rightBlinker) or \
         self.lane_turn_direction != TurnDirection.none or route in ("turnLeft", "turnRight")
-      if self.turn_finish.update(side, yaw_rate, any_source, target=lambda s: self._turn_target(s, gps)) and side != 0:
+      if self.turn_finish.update(side, yaw_rate, any_source, target=lambda s: self._turn_target(s, gps),
+                                 v_ego=v_ego) and side != 0:
         self.desire = log.Desire.none
         self.lane_turn_direction = TurnDirection.none
+    except Exception:
+      pass
+    # Canopy Boost: tell card where this turn is (entry, exit, unwinding, done); nothing written on a straight
+    try:
+      if self.turn_phase is not None:
+        tf = self.turn_finish
+        self.turn_phase.publish(tf.episode, tf.side, tf.phase, tf.target, tf.source, tf.heading,
+                                self.desire in (log.Desire.turnLeft, log.Desire.turnRight))
     except Exception:
       pass
 

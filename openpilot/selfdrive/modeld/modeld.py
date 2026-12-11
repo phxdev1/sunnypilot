@@ -37,6 +37,7 @@ from openpilot.common.transformations.camera import DEVICE_CAMERAS
 from openpilot.system.camerad.cameras.nv12_info import get_nv12_info
 from openpilot.common.transformations.model import get_warp_matrix
 from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper
+from openpilot.sunnypilot.canopy.turn_finish import model_yaw_left
 from openpilot.selfdrive.controls.lib.drive_helpers import get_accel_from_plan, should_stop, smooth_value, get_curvature_from_plan
 from openpilot.selfdrive.modeld.parse_model_outputs import Parser
 from openpilot.selfdrive.modeld.fill_model_msg import fill_model_msg, fill_driving_model_data, fill_pose_msg, PublishState
@@ -478,8 +479,10 @@ def main(demo=False):
           gps = (glat, glon, ghdg) if None not in (glat, glon, ghdg) else None
       _pos = modelv2_send.modelV2.position  # Canopy: route turn curvature shadow
       plan_xy = (list(_pos.x), list(_pos.y)) if len(_pos.x) else None
-      try:   # Canopy turn finish: the model's own yaw-rate estimate, rad/s, left positive
-        _yaw_rate = float(modelv2_send.modelV2.orientationRate.z[0]) if len(modelv2_send.modelV2.orientationRate.z) else None
+      try:   # Canopy turn finish: the model's own yaw-rate estimate, flipped to left positive (Dec 10, route 59: unflipped,
+        # every turn counted as rotating away and only the timeout ever ended one)
+        _yaw_z = modelv2_send.modelV2.orientationRate.z
+        _yaw_rate = model_yaw_left(_yaw_z[0]) if len(_yaw_z) else None
       except Exception:
         _yaw_rate = None
       _dh_t0 = time.monotonic()

@@ -45,9 +45,29 @@ def test_a_slow_start_is_not_an_unwind():
   assert drive(f, 1, 3.0, 5.0) is None      # creeping into a turn, peak too low to call an unwind
 
 
-def test_it_times_out():
+def test_it_times_out_max_s_after_the_turn_starts():
   f = TurnFinish(DT)
-  assert drive(f, 1, 0.0, tf.MAX_S + 1.0) is not None and f.why == "timeout"
+  t = drive(f, 1, 2.0, 30.0)                # 2 deg/s: START_DEG at 5 s, then MAX_S of turning without coming round
+  assert t is not None and f.why == "timeout"
+  assert abs(t - (tf.START_DEG / 2.0 + tf.MAX_S)) < 0.2 and abs(f.t - tf.MAX_S) < 0.1
+
+
+def test_waiting_at_a_red_light_never_times_out():
+  """Route 59, 316-328 s: 11.6 s stopped with the blinker on timed the turn out, then the turn ran with no desire."""
+  f = TurnFinish(DT)
+  for _ in range(int(60.0 / DT)):
+    assert f.update(-1, 0.0, True, v_ego=0.0) is False
+  assert f.phase == "entry" and f.t == 0.0 and f.approach_t == 0.0
+
+
+def test_moving_without_turning_lets_go_after_the_approach_backstop():
+  f = TurnFinish(DT)
+  t = None
+  for i in range(int(30.0 / DT)):
+    if f.update(1, 0.0, True, v_ego=5.0):
+      t = (i + 1) * DT
+      break
+  assert t is not None and f.why == "timeout" and abs(t - tf.APPROACH_MAX_S) < 0.1
 
 
 def test_it_stays_off_until_every_source_lets_go_then_rearms():
@@ -63,7 +83,7 @@ def test_no_yaw_reading_judges_nothing_but_still_times_out():
   f = TurnFinish(DT)
   for _ in range(int(2.0 / DT)):
     assert f.update(1, None, True) is False
-  assert drive(f, 1, float("nan"), tf.MAX_S) is not None and f.why == "timeout"
+  assert drive(f, 1, float("nan"), tf.APPROACH_MAX_S) is not None and f.why == "timeout"
 
 
 # ---- the turn's own size (Mark, Dec 9: "Not every turn is 90 degrees") ----
@@ -106,10 +126,11 @@ def test_unwind_ignored_before_70_percent_of_the_turn():
 def test_max_s_scales_with_the_turn():
   assert tf.limits(90.0, "map")[2] == tf.MAX_S
   assert tf.limits(45.0, "map")[2] == tf.MIN_MAX_S
-  assert tf.limits(150.0, "route")[2] == 20.0
+  assert abs(tf.limits(150.0, "route")[2] - tf.MAX_S * 150.0 / 90.0) < 1e-9
   assert tf.limits(170.0, "route")[2] == tf.MAX_MAX_S
   f = TurnFinish(DT)
-  assert drive_target(f, 1, 0.0, 30.0, (150.0, "map")) is not None and f.why == "timeout" and abs(f.t - 20.0) < 0.1
+  assert drive_target(f, 1, 2.0, 30.0, (150.0, "map")) is not None and f.why == "timeout"
+  assert abs(f.t - tf.MAX_S * 150.0 / 90.0) < 0.1
 
 
 def test_default_source_keeps_todays_numbers():
@@ -146,3 +167,44 @@ def test_finish_logged_off_the_frame(monkeypatch):
   ((fn, (feature, why, conf, ctx, live)),) = queued
   assert fn is tf._log_decision and feature == "turn_finish" and why == "done" and live
   assert ctx["target"] == 120.0 and ctx["source"] == "map" and abs(ctx["rot"] - 112.0) < 2.0
+
+
+# ---- Boost's view: the turn's phase ----
+
+def test_phase_entry_until_60_percent_of_the_target_then_exit_then_done():
+  f = TurnFinish(DT)
+  phases = []
+  for _ in range(int(6.0 / DT)):
+    f.update(1, math.radians(20.0), True, target=lambda s: (90.0, "map"))
+    phases.append((round(f.heading, 1), f.phase))
+  first_exit = next(h for h, p in phases if p == "exit")
+  assert all(p == "entry" for h, p in phases if h < tf.ENTRY_FRAC * 90.0 - 0.01)
+  assert abs(first_exit - tf.ENTRY_FRAC * 90.0) < 1.5
+  assert phases[-1][1] == "done"
+
+
+def test_phase_unwinding_before_60_percent_ends_entry_for_good():
+  f = TurnFinish(DT)
+  drive_target(f, 1, 30.0, 1.0, (120.0, "map"))       # 30 deg in, peak 30 deg/s
+  assert f.phase == "entry"
+  drive_target(f, 1, 5.0, 0.2, (120.0, "map"))        # easing off under 35% of the peak
+  assert f.phase == "unwinding"
+  drive_target(f, 1, 30.0, 0.5, (120.0, "map"))       # back on it: still not entry
+  assert f.phase == "unwinding"
+
+
+def test_phase_none_without_a_desire_and_episode_counts_turns():
+  f = TurnFinish(DT)
+  assert f.phase == "none" and f.episode == 0
+  f.update(1, 0.0, True)
+  assert f.phase == "entry" and f.episode == 1
+  f.update(0, 0.0, False)
+  assert f.phase == "none"
+  f.update(-1, 0.0, True)
+  assert f.episode == 2
+
+
+def test_model_yaw_is_flipped_to_left_positive():
+  assert tf.model_yaw_left(0.4) == -0.4      # the model's right turn
+  assert tf.model_yaw_left(-0.2) == 0.2
+  assert tf.model_yaw_left(float("nan")) is None and tf.model_yaw_left(None) is None

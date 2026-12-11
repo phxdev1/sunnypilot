@@ -14,9 +14,9 @@ from openpilot.sunnypilot.canopy import settings_store as store
 REMOTE_HIDDEN = ("hud",)
 
 
-def _assist_available() -> bool:
+def _boost_available() -> bool:
   try:
-    from openpilot.sunnypilot.canopy import assist_torque  # noqa: F401
+    from openpilot.sunnypilot.canopy import boost  # noqa: F401
     return True
   except Exception:
     return False
@@ -30,7 +30,7 @@ def _known(p, name) -> bool:
     return type(e).__name__ != "UnknownKeyName"
 
 
-def snapshot(params=None, base_dir=None, assist=None) -> dict:
+def snapshot(params=None, base_dir=None, boost=None) -> dict:
   if params is None:
     try:
       params = store._open_params()
@@ -49,13 +49,15 @@ def snapshot(params=None, base_dir=None, assist=None) -> dict:
         row["values"] = list(s.values)
       out_params.append(row)
   out = {"ok": True, "flags": flags, "params": out_params}
-  if assist if assist is not None else _assist_available():
-    out["assist"] = {"level": store.assist_level(), "min": store.ASSIST_MIN, "max": store.ASSIST_MAX}
+  if boost if boost is not None else _boost_available():
+    out["boost"] = {"level": store.boost_level(), "min": store.BOOST_MIN, "max": store.BOOST_MAX}
+    out["assist"] = dict(out["boost"])   # the head unit app's older name, until it reads "boost"
   return out
 
 
 def apply(body, parked: bool, params=None, base_dir=None):
-  """(http code, reply). body is {"flag": key, "on": bool} or {"param": name, "value": v} or {"assist": level}."""
+  """(http code, reply). body is {"flag": key, "on": bool} or {"param": name, "value": v} or {"boost": level}
+  ({"assist": level} is the older name, still accepted)."""
   if not isinstance(body, dict):
     return 400, {"ok": False, "error": "body"}
   if "flag" in body:
@@ -90,14 +92,15 @@ def apply(body, parked: bool, params=None, base_dir=None):
     except ValueError:
       return 400, {"ok": False, "error": "value"}
     return 200, {"ok": True, "param": s.name, "value": store.read_param(s, p)}
-  if "assist" in body:
-    if not _assist_available():
-      return 404, {"ok": False, "error": "no assist"}
+  if "boost" in body or "assist" in body:
+    if not _boost_available():
+      return 404, {"ok": False, "error": "no boost"}
     if not parked:
       return 409, {"ok": False, "error": "park"}
     try:
-      store.set_assist_level(body.get("assist"))
+      store.set_boost_level(body["boost"] if "boost" in body else body.get("assist"))
     except ValueError:
       return 400, {"ok": False, "error": "value"}
-    return 200, {"ok": True, "assist": store.assist_level()}
+    level = store.boost_level()
+    return 200, {"ok": True, "boost": level, "assist": level}
   return 400, {"ok": False, "error": "nothing to set"}

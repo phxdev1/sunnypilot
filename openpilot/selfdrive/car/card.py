@@ -27,9 +27,9 @@ from openpilot.sunnypilot.selfdrive.car import interfaces as sunnypilot_interfac
 from openpilot.sunnypilot.canopy.leaf_bsm import LeafBlindspot
 
 try:
-  from openpilot.sunnypilot.canopy.assist_torque import AssistTorque
+  from openpilot.sunnypilot.canopy.boost import Boost, expire_grant
 except Exception:
-  AssistTorque = None
+  Boost = expire_grant = None
 
 REPLAY = "REPLAY" in os.environ
 
@@ -130,8 +130,8 @@ class Car:
 
     self.leaf_bsm = LeafBlindspot() if self.CP.carFingerprint in ("NISSAN_LEAF", "NISSAN_LEAF_IC") else None
 
-    # Canopy: configurable Leaf assist torque (stock unless /data/canopy/assist_level says otherwise)
-    self.assist_torque = AssistTorque() if AssistTorque is not None and self.CP.brand == "nissan" else None
+    # Canopy Boost: extra Leaf torque into a known slow turn, stock otherwise (canopy/boost.py)
+    self.boost = Boost() if Boost is not None and self.CP.brand == "nissan" else None
 
     self.CP.alternativeExperience = 0
     # mads
@@ -290,12 +290,14 @@ class Car:
     if self.sm.all_alive(['carControl']):
       # send car controls over can
       now_nanos = self.can_log_mono_time if REPLAY else int(time.monotonic() * 1e9)
-      # Canopy: set LKAS assist torque before the controller builds this frame's LKAS message
-      if self.assist_torque is not None:
+      # Canopy Boost: set the LKAS torque limit before the controller builds this frame's LKAS message. Boost is a
+      # grant update() must renew every frame; expire_grant puts stock back once it is not renewed, whatever happened.
+      if self.boost is not None:
         try:
-          self.assist_torque.update(CS.vEgo, CS.steerFaultTemporary, CC.latActive)
+          self.boost.update(CS, CC.latActive)
         except Exception:
-          pass
+          expire_grant(self.boost, float("inf"))   # any failure: stock now
+        expire_grant(self.boost)
       self.last_actuators_output, can_sends = self.CI.apply(CC, convert_carControlSP(CC_SP), now_nanos)
       self.pm.send('sendcan', can_list_to_can_capnp(can_sends, msgtype='sendcan', valid=CS.canValid))
 

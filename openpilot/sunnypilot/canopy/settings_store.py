@@ -20,8 +20,8 @@ from typing import Optional
 
 CANOPY_DIR = os.environ.get("CANOPY_DIR", "/data/canopy")
 
-ASSIST_MIN = 1
-ASSIST_MAX = 5
+BOOST_MIN = 1
+BOOST_MAX = 5
 
 GATES_FILE = "gates.json"
 GARAGE_FILE = "garage.json"
@@ -308,26 +308,26 @@ def choice_index(setting: ParamSetting, value) -> int:
   return min(range(len(setting.values)), key=lambda i: abs(setting.values[i] - v))
 
 
-# ---- assist strength (owned by the left turn thread; we only call read/write) ----
+# ---- Boost (canopy/boost.py owns the level files; we only call read/write) ----
 
-def assist_level() -> int:
-  """Assist strength 1..5, or 1 (stock) whenever the level file cannot be read."""
+def boost_level() -> int:
+  """Boost 1..5, or 1 (stock) whenever the level file cannot be read."""
   try:
-    from openpilot.sunnypilot.canopy.assist_torque import read_level
+    from openpilot.sunnypilot.canopy.boost import read_level
     return int(read_level())
   except Exception:
     return 1
 
 
-def set_assist_level(level: int) -> None:
-  """Persist assist strength. Raises ValueError outside 1..5."""
+def set_boost_level(level: int) -> None:
+  """Persist the Boost level. Raises ValueError outside 1..5."""
   try:
     lvl = int(round(float(level)))
   except (TypeError, ValueError) as e:
-    raise ValueError(f"assist level must be an integer 1..5, got {level!r}") from e
-  if not ASSIST_MIN <= lvl <= ASSIST_MAX:
-    raise ValueError(f"assist level must be {ASSIST_MIN}..{ASSIST_MAX}, got {level!r}")
-  from openpilot.sunnypilot.canopy.assist_torque import write_level
+    raise ValueError(f"boost level must be an integer 1..5, got {level!r}") from e
+  if not BOOST_MIN <= lvl <= BOOST_MAX:
+    raise ValueError(f"boost level must be {BOOST_MIN}..{BOOST_MAX}, got {level!r}")
+  from openpilot.sunnypilot.canopy.boost import write_level
   write_level(lvl)
 
 
