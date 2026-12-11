@@ -346,12 +346,12 @@ class DesireHelper:
         self.lane_turn_direction = TurnDirection.none
     except Exception:
       pass
-    # Canopy Boost: tell card where this turn is (entry, exit, unwinding, done); nothing written on a straight
+    # Canopy Boost: tell card where this turn is (entry, exit, unwinding, return, done); nothing written on a straight
     try:
       if self.turn_phase is not None:
-        tf = self.turn_finish
-        self.turn_phase.publish(tf.episode, tf.side, tf.phase, tf.target, tf.source, tf.heading,
-                                self.desire in (log.Desire.turnLeft, log.Desire.turnRight))
+        ep, side, phase, target, source, heading, why = self.turn_finish.report()
+        self.turn_phase.publish(ep, side, phase, target, source, heading,
+                                self.desire in (log.Desire.turnLeft, log.Desire.turnRight), why)
     except Exception:
       pass
 

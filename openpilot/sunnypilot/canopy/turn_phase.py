@@ -1,7 +1,8 @@
 """Canopy turn phase: where the current turn is, from modeld (turn_finish) to card (Boost).
 
-modeld's DesireHelper writes one small JSON record to tmpfs every model frame while a turn is in its entry phase,
-and once on every change after that; nothing is written on a straight. The record carries CLOCK_MONOTONIC, which
+modeld's DesireHelper writes one small JSON record to tmpfs every model frame while a turn is in its entry or return
+phase, and once on every change otherwise; nothing is written on a straight. "why" says what began the phase
+(turn_finish: "unwinding", "desire_off", "done", "timeout"), or is null. The record carries CLOCK_MONOTONIC, which
 both processes share, so the reader can tell a fresh record from a stale one. A missing, unparsable or stale record
 is no turn at all, so Boost falls back to stock if modeld stops writing.
 """
@@ -13,6 +14,7 @@ import time
 SHM_DIR = os.environ.get("CANOPY_BANNER_DIR", "/dev/shm/canopy")
 PATH = os.path.join(SHM_DIR, "turn_phase")
 STALE_S = 0.2
+EVERY_FRAME = ("entry", "return")   # Boost may grant in these, so they must stay fresh
 KNOWN_SOURCES = ("route", "map", "habit")   # the bare default target is not a known turn
 
 
@@ -22,17 +24,17 @@ class TurnPhaseWriter:
     self.clock = clock
     self._last = None
 
-  def publish(self, episode, side, phase, target, source, heading, desire) -> None:
-    """Never raises. Writes every frame in entry, once per change otherwise, nothing while idle."""
+  def publish(self, episode, side, phase, target, source, heading, desire, why=None) -> None:
+    """Never raises. Writes every frame in entry and return, once per change otherwise, nothing while idle."""
     try:
       key = (episode, side, phase, source, bool(desire))
-      if phase != "entry" and key == self._last:
+      if phase not in EVERY_FRAME and key == self._last:
         return
       if self._last is None and side == 0:
         return
       rec = {"t": round(self.clock(), 4), "ep": int(episode), "side": int(side), "phase": str(phase),
              "target": round(float(target), 1), "source": str(source), "heading": round(float(heading), 1),
-             "desire": bool(desire)}
+             "desire": bool(desire), "why": None if why is None else str(why)}
       parent = os.path.dirname(self.path)
       if parent:
         os.makedirs(parent, exist_ok=True)

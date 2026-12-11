@@ -21,12 +21,13 @@ class Clock:
 
 
 class CS:
-  def __init__(self, mph=8.0, a=0.0, pressed=False, torque=0.0, fault=False):
+  def __init__(self, mph=8.0, a=0.0, pressed=False, torque=0.0, fault=False, angle=0.0):
     self.vEgo = self.vEgoRaw = mph * MPH_TO_MS
     self.aEgo = a
     self.steeringPressed = pressed
     self.steeringTorque = torque
     self.steerFaultTemporary = fault
+    self.steeringAngleDeg = angle
 
 
 def make(tmp_path, level="3", legacy=None):
@@ -42,19 +43,20 @@ def make(tmp_path, level="3", legacy=None):
   return b, clock, target
 
 
-def phase(tmp_path, clock, phase="entry", source="map", target=90.0, side=1, desire=True, ep=1, age=0.0, heading=10.0):
+def phase(tmp_path, clock, phase="entry", source="map", target=90.0, side=1, desire=True, ep=1, age=0.0, heading=10.0,
+          why=None):
   rec = {"t": clock.t - age, "ep": ep, "side": side, "phase": phase, "target": target, "source": source,
-         "heading": heading, "desire": desire}
+         "heading": heading, "desire": desire, "why": why}
   (tmp_path / "turn_phase").write_text(json.dumps(rec))
 
 
-def frames(b, clock, cs, n=20, lat=True, refresh=None):
+def frames(b, clock, cs, n=20, lat=True, refresh=None, cmd=None):
   out = None
   for _ in range(n):
     clock.t += 0.01
     if refresh:
       refresh()
-    out = b.update(cs, lat)
+    out = b.update(cs, lat, cmd)
     expire_grant(b, clock.t)
   return out
 
@@ -164,7 +166,7 @@ def test_missing_turn_target_is_stock(tmp_path, target):
   assert frames(b, clock, CS(), refresh=lambda: phase(tmp_path, clock, target=target)) == 1.0
 
 
-@pytest.mark.parametrize("ph", ["unwinding", "exit", "done", "none"])
+@pytest.mark.parametrize("ph", ["unwinding", "exit", "done", "none", "Return"])
 def test_any_phase_but_entry_is_stock(tmp_path, ph):
   b, clock, _ = make(tmp_path)
   assert frames(b, clock, CS(), refresh=lambda: phase(tmp_path, clock, phase=ph)) == 1.0 and b.why == "phase"
@@ -267,32 +269,92 @@ def test_level_change_is_seen_within_read_s(tmp_path):
   assert frames(b, clock, CS(), n=int(bm.READ_S / 0.01) + 1, refresh=refresh) == 1.0
 
 
-# ---- the fault latch ----
+# ---- the fault latch: real faults only ----
 
-def test_fault_latches_back_to_stock(tmp_path):
+def fault_for(b, clock, seconds, refresh, **kw):
+  """steerFaultTemporary for this long, then clear frames: returns the torque on the fault's frames."""
+  out = [frames(b, clock, CS(fault=True, **kw), n=1, refresh=refresh) for _ in range(int(round(seconds / 0.01)))]
+  frames(b, clock, CS(**kw), n=1, refresh=refresh)
+  return out
+
+
+def test_a_fault_frame_is_stock(tmp_path):
   b, clock, target, refresh = boosted(tmp_path)
-  assert frames(b, clock, CS(fault=True), n=1, refresh=refresh) == 1.0
-  assert b.latched
-  assert frames(b, clock, CS(), n=30, refresh=refresh) == 1.0
-  assert [e["event"] for e in events(tmp_path)].count("fault_latch") == 1
+  assert frames(b, clock, CS(fault=True), n=1, refresh=refresh) == 1.0 and b.why == "fault"
+  assert not b.latched
 
 
-def test_fault_with_lateral_inactive_still_latches(tmp_path):
-  b, clock, _ = make(tmp_path, "5")
-  frames(b, clock, CS(fault=True), n=1, lat=False)
-  assert b.latched
+def test_a_long_fault_while_boosting_latches_for_the_drive(tmp_path):
+  b, clock, target, refresh = boosted(tmp_path)
+  assert set(fault_for(b, clock, 0.5, refresh)) == {1.0}
+  assert b.latched and (tmp_path / "assist_latch").exists()
+  assert frames(b, clock, CS(), n=30, refresh=refresh) == 1.0 and b.why == "latch"
+  b.now = lambda: __import__("time").time() + bm.LATCH_HOLD_S + 1        # the file has lapsed: memory still holds
+  assert frames(b, clock, CS(), n=30, refresh=lambda: phase(tmp_path, clock, ep=2)) == 1.0 and b.why == "latch"
+  latches = [e for e in events(tmp_path) if e["event"] == "fault_latch"]
+  assert len(latches) == 1 and latches[0]["why"] == "long"
+
+
+def test_one_short_fault_does_not_latch(tmp_path):
+  b, clock, target, refresh = boosted(tmp_path)
+  fault_for(b, clock, 0.2, refresh)
+  assert not b.latched and not (tmp_path / "assist_latch").exists()
+  assert frames(b, clock, CS(), n=20, refresh=refresh) == 1.5
+
+
+def test_two_short_faults_within_a_minute_latch(tmp_path):
+  b, clock, target, refresh = boosted(tmp_path)
+  fault_for(b, clock, 0.2, refresh)
+  clock.t += 30.0
+  frames(b, clock, CS(), n=20, refresh=refresh)
+  assert target.LKAS_MAX_TORQUE == 1.5
+  fault_for(b, clock, 0.1, refresh)
+  assert b.latched and [e["why"] for e in events(tmp_path) if e["event"] == "fault_latch"] == ["onsets"]
+
+
+def test_two_short_faults_a_minute_apart_do_not_latch(tmp_path):
+  b, clock, target, refresh = boosted(tmp_path)
+  fault_for(b, clock, 0.2, refresh)
+  clock.t += bm.FAULT_WINDOW_S + 1.0
+  frames(b, clock, CS(), n=20, refresh=refresh)
+  fault_for(b, clock, 0.2, refresh)
+  assert not b.latched
+
+
+@pytest.mark.parametrize("why,lat,mph", [("lat_off", False, 8.0), ("slow", True, 0.68 / MPH_TO_MS)])
+def test_faults_not_under_real_boost_are_ignored(tmp_path, why, lat, mph):
+  """Route 5a: a fault at drive start, 0.68 m/s, lateral off, latched Boost off for the whole drive."""
+  b, clock, target, refresh = boosted(tmp_path)
+  for _ in range(3):
+    frames(b, clock, CS(mph=mph, fault=True), n=100, lat=lat, refresh=refresh)
+    frames(b, clock, CS(mph=mph), n=1, lat=lat, refresh=refresh)
+  assert not b.latched and not (tmp_path / "assist_latch").exists()
+  ignored = [e for e in events(tmp_path) if e["event"] == "fault_ignored"]
+  assert len(ignored) == 1                                                  # rate-limited
+  assert ignored[0]["why"] == why
+
+
+def test_fault_while_stock_is_ignored(tmp_path):
+  b, clock, target = make(tmp_path, "5")
+  frames(b, clock, CS(fault=True), n=100, refresh=lambda: phase(tmp_path, clock, phase="exit"))
+  assert not b.latched
+  assert [e["why"] for e in events(tmp_path) if e["event"] == "fault_ignored"] == ["not_boosted"]
 
 
 def test_latch_survives_a_restart(tmp_path):
   b, clock, _, refresh = boosted(tmp_path)
-  frames(b, clock, CS(fault=True), n=1, refresh=refresh)
+  fault_for(b, clock, 0.5, refresh)
   again, clock2, _ = make(tmp_path)
   assert frames(again, clock2, CS(), refresh=lambda: phase(tmp_path, clock2)) == 1.0 and again.why == "latch"
 
 
-def test_latch_expires_after_the_hold(tmp_path):
+def test_latch_file_holds_ten_minutes(tmp_path):
   b, clock, _, refresh = boosted(tmp_path)
-  frames(b, clock, CS(fault=True), n=1, refresh=refresh)
+  fault_for(b, clock, 0.5, refresh)
+  assert bm.LATCH_HOLD_S == 600.0
+  later, clock2, _ = make(tmp_path)
+  later.now = lambda: __import__("time").time() + bm.LATCH_HOLD_S - 5
+  assert frames(later, clock2, CS(), refresh=lambda: phase(tmp_path, clock2)) == 1.0
   later, clock2, _ = make(tmp_path)
   later.now = lambda: __import__("time").time() + bm.LATCH_HOLD_S + 1
   assert frames(later, clock2, CS(), refresh=lambda: phase(tmp_path, clock2)) == 1.5
@@ -302,6 +364,74 @@ def test_fault_at_stock_writes_no_latch(tmp_path):
   b, clock, _ = make(tmp_path, "1")
   frames(b, clock, CS(fault=True), n=1)
   assert not (tmp_path / "assist_latch").exists()
+
+
+# ---- the return ----
+
+def returning(tmp_path, side=1, ep=1, why="unwinding"):
+  b, clock, target = make(tmp_path)
+  def refresh():
+    phase(tmp_path, clock, phase="return", side=side, ep=ep, desire=False, why=why)
+  return b, clock, target, refresh
+
+
+def test_return_boosts_while_the_wheel_lags_the_command(tmp_path):
+  b, clock, target, refresh = returning(tmp_path)
+  assert frames(b, clock, CS(angle=80.0), cmd=40.0, refresh=refresh) == 1.5 and target.LKAS_MAX_TORQUE == 1.5
+  assert frames(b, clock, CS(angle=42.0), cmd=40.0, n=1, refresh=refresh) == 1.0 and b.why == "caught_up"
+  assert frames(b, clock, CS(angle=45.0), cmd=30.0, n=20, refresh=refresh) == 1.5       # behind again: still in return
+  assert frames(b, clock, CS(angle=9.0), cmd=0.0, n=1, refresh=refresh) == 1.0 and b.why == "return_done"
+  assert frames(b, clock, CS(angle=40.0), cmd=0.0, n=20, refresh=refresh) == 1.0         # done for this turn
+  ev = [e for e in events(tmp_path) if e["event"].startswith("return")]
+  assert [e["event"] for e in ev] == ["return_start", "return_done"]
+  assert ev[0]["why"] == "unwinding" and ev[1]["angle"] == 9.0
+
+
+def test_return_right_turn_lag_sign(tmp_path):
+  b, clock, _, refresh = returning(tmp_path, side=-1)
+  assert frames(b, clock, CS(angle=-80.0), cmd=-40.0, refresh=refresh) == 1.5
+  assert frames(b, clock, CS(angle=-30.0), cmd=-40.0, n=1, refresh=refresh) == 1.0      # wheel short of it: no help
+  assert b.why == "caught_up"
+
+
+def test_return_lag_at_three_degrees_is_stock(tmp_path):
+  b, clock, _, refresh = returning(tmp_path)
+  assert frames(b, clock, CS(angle=43.0), cmd=40.0, refresh=refresh) == 1.0
+  assert frames(b, clock, CS(angle=43.5), cmd=40.0, n=1, refresh=refresh) == 1.5
+
+
+def test_return_times_out_after_four_seconds(tmp_path):
+  b, clock, _, refresh = returning(tmp_path)
+  assert frames(b, clock, CS(angle=90.0), cmd=40.0, n=int(bm.RETURN_S / 0.01) - 5, refresh=refresh) == 1.5
+  assert frames(b, clock, CS(angle=90.0), cmd=40.0, n=10, refresh=refresh) == 1.0 and b.why == "return_over"
+  assert frames(b, clock, CS(angle=90.0), cmd=40.0, n=50, refresh=refresh) == 1.0
+  assert [e["event"] for e in events(tmp_path)].count("return_timeout") == 1
+  assert frames(b, clock, CS(angle=90.0), cmd=40.0, refresh=lambda: phase(tmp_path, clock, phase="return", ep=2,
+                                                                        desire=False)) == 1.5   # the next turn
+
+
+def test_driver_press_cuts_the_return_for_the_turn(tmp_path):
+  b, clock, _, refresh = returning(tmp_path)
+  assert frames(b, clock, CS(angle=80.0), cmd=40.0, refresh=refresh) == 1.5
+  frames(b, clock, CS(angle=80.0, pressed=True), cmd=40.0, n=15, refresh=refresh)
+  assert frames(b, clock, CS(angle=80.0), cmd=40.0, n=50, refresh=refresh) == 1.0 and b.why == "push"
+
+
+@pytest.mark.parametrize("kw,why", [({"mph": MAX_MPH + 1.0}, "speed"), ({"mph": 0.0}, "stopped")])
+def test_return_keeps_the_speed_rules(tmp_path, kw, why):
+  b, clock, _, refresh = returning(tmp_path)
+  assert frames(b, clock, CS(angle=80.0, **kw), cmd=40.0, refresh=refresh) == 1.0 and b.why == why
+
+
+def test_return_needs_a_known_target_lat_and_a_command(tmp_path):
+  b, clock, _ = make(tmp_path)
+  assert frames(b, clock, CS(angle=80.0), cmd=40.0,
+                refresh=lambda: phase(tmp_path, clock, phase="return", source="default", desire=False)) == 1.0
+  assert b.why == "target"
+  b, clock, _, refresh = returning(tmp_path)
+  assert frames(b, clock, CS(angle=80.0), cmd=40.0, lat=False, refresh=refresh) == 1.0 and b.why == "lat"
+  assert frames(b, clock, CS(angle=80.0), cmd=None, refresh=refresh) == 1.0 and b.why == "angle"
+  assert frames(b, clock, CS(angle=float("nan")), cmd=40.0, refresh=refresh) == 1.0 and b.why == "angle"
 
 
 # ---- level files ----

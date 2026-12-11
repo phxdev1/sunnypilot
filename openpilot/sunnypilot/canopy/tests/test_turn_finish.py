@@ -208,3 +208,47 @@ def test_model_yaw_is_flipped_to_left_positive():
   assert tf.model_yaw_left(0.4) == -0.4      # the model's right turn
   assert tf.model_yaw_left(-0.2) == 0.2
   assert tf.model_yaw_left(float("nan")) is None and tf.model_yaw_left(None) is None
+
+
+# ---- the return: Boost may help the wheel back for RETURN_S ----
+
+def test_return_from_unwinding_lasts_return_s_after_the_desire_ends():
+  f = TurnFinish(DT)
+  drive_target(f, 1, 30.0, 1.0, (120.0, "map"))
+  assert f.report()[2] == "entry"
+  drive_target(f, 1, 5.0, 0.1, (120.0, "map"))        # unwinding: the return begins
+  ep, side, ph, target, source, _, why = f.report()
+  assert (ep, side, ph, target, source, why) == (1, 1, "return", 120.0, "map", "unwinding")
+  t = 0.1
+  f.update(0, 0.0, False)                              # the desire ends: the turn resets, the return goes on
+  assert f.phase == "none" and f.report()[2] == "return"
+  while f.report()[2] == "return":
+    f.update(0, 0.0, False)
+    t += DT
+  assert abs(t - tf.RETURN_S) <= DT + 1e-9 and f.report()[:3] == (1, 0, "none")
+
+
+def test_return_begins_when_the_desire_ends_or_the_turn_finishes():
+  f = TurnFinish(DT)
+  drive_target(f, -1, -20.0, 1.0, (90.0, "route"))
+  f.update(0, 0.0, False)                              # blinker off before any unwinding
+  assert f.report()[2] == "return" and f.report()[1] == -1 and f.report()[6] == "desire_off"
+  f = TurnFinish(DT)
+  drive_target(f, 1, 25.0, 4.0, (90.0, "map"))         # comes around: done
+  assert f.finished and f.report()[2] == "return" and f.report()[6] == "done"
+
+
+def test_a_new_turn_ends_the_return():
+  f = TurnFinish(DT)
+  drive_target(f, 1, 30.0, 1.0, (90.0, "map"))
+  f.update(0, 0.0, False)
+  assert f.report()[2] == "return"
+  f.update(-1, 0.0, True)
+  assert f.report()[:3] == (2, -1, "entry")
+
+
+def test_no_return_without_a_turn():
+  f = TurnFinish(DT)
+  for _ in range(10):
+    f.update(0, 0.0, False)
+  assert f.report()[2] == "none"

@@ -9,9 +9,9 @@ from openpilot.system.ui.sunnypilot.widgets.list_view import ListItemSP
 from openpilot.system.ui.sunnypilot.widgets.option_control import OptionControlSP
 
 TITLE = "Boost"
-DESCRIPTION = ("Extra steering push on the way into a known turn below 18 mph. 1 is stock (off). "
-               "It drops back to stock as the turn comes around, when you hold the wheel, and for the rest "
-               "of the drive if the steering faults.")
+DESCRIPTION = ("Extra steering push into a known turn below 18 mph, and back out of it while the wheel lags. "
+               "1 is stock (off). It drops back to stock once the wheel is back, when you hold the wheel, and "
+               "for the rest of the drive if the steering faults while boosted.")
 
 
 class BoostControlSP(OptionControlSP):

@@ -294,7 +294,7 @@ class Car:
       # grant update() must renew every frame; expire_grant puts stock back once it is not renewed, whatever happened.
       if self.boost is not None:
         try:
-          self.boost.update(CS, CC.latActive)
+          self.boost.update(CS, CC.latActive, CC.actuators.steeringAngleDeg)
         except Exception:
           expire_grant(self.boost, float("inf"))   # any failure: stock now
         expire_grant(self.boost)

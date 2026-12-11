@@ -28,6 +28,12 @@ is the backstop. A turn that reaches the cap ends its desire, so the model goes 
 phase tells Boost (canopy/boost.py) where the turn is: "entry" from the start until ENTRY_FRAC of the target, the
 first sign of unwinding, or the desire ending; then "exit", "unwinding" and "done". It never goes back to "entry"
 in the same episode.
+
+Dec 10 evening, route 5a (Mark: "we're oversteering ... the wheel doesn't return fast enough"): on the way out the
+wheel was still further round than commanded by >5 deg in half the frames, so Boost helps the return too. From the
+first sign of unwinding, or the moment the turn desire ends (finished, or its source let go), report() says "return"
+for RETURN_S, even after the episode itself has been reset; Boost in card decides from the wheel whether it helps.
+A new episode ends the return at once.
 """
 import math
 
@@ -51,6 +57,7 @@ DEFAULT_TARGET_DEG = 90.0
 FINISH_MARGIN_DEG = 8.0
 UNWIND_TARGET_FRAC = 0.7
 MIN_MAX_S, MAX_MAX_S = 6.0, 14.0
+RETURN_S = 4.0           # the return phase lasts at most this long per turn
 
 
 def model_yaw_left(z):
@@ -85,6 +92,9 @@ class TurnFinish:
     self.done_deg, self.unwind_deg, self.max_s = DONE_DEG, UNWIND_MIN_DEG, MAX_S
     self.episode = 0       # counts turn episodes, so a reader can tell one turn from the next
     self.phase = "none"
+    self.ret = None        # the turn being returned from: (episode, side, target, source, heading, why)
+    self.ret_t = 0.0
+    self.ret_ep = 0        # the last episode a return began for: one per turn
 
   def _reset(self):
     self.side, self.heading, self.peak, self.t, self.approach_t = 0, 0.0, 0.0, 0.0, 0.0
@@ -93,8 +103,22 @@ class TurnFinish:
     self.target, self.source = DEFAULT_TARGET_DEG, "default"
     self.done_deg, self.unwind_deg, self.max_s = DONE_DEG, UNWIND_MIN_DEG, MAX_S
 
+  def _begin_return(self, why):
+    if self.ret_ep == self.episode or self.side == 0:
+      return
+    self.ret = (self.episode, self.side, self.target, self.source, self.heading, why)
+    self.ret_t, self.ret_ep = 0.0, self.episode
+
+  def report(self):
+    """(episode, side, phase, target, source, heading, why) for turn_phase: the return while it lasts, else the turn."""
+    if self.ret is not None:
+      ep, side, target, source, heading, why = self.ret
+      return ep, side, "return", target, source, heading, why
+    return self.episode, self.side, self.phase, self.target, self.source, self.heading, self.why
+
   def _start(self, side, target):
     self._reset()
+    self.ret = None
     self.side = side
     self.episode += 1
     self.phase = "entry"
@@ -127,12 +151,17 @@ class TurnFinish:
     or source "default" keeps the fixed numbers.
     v_ego: m/s; the clocks only run while moving (None: always moving).
     Returns True when the turn desire must be suppressed this frame."""
+    if self.ret is not None:
+      self.ret_t += self.dt
+      if self.ret_t >= RETURN_S:
+        self.ret = None
     if self.finished:
       if not any_source:
         self._reset()
         return False
       return True
     if side == 0:
+      self._begin_return("desire_off")
       self._reset()
       return False
     if side != self.side:
@@ -158,10 +187,13 @@ class TurnFinish:
     if self.why is not None:
       self.finished = True
       self.phase = "done"
+      self._begin_return(self.why)
       self._log()
       return True
     if self.phase == "entry" and (unwinding or self.heading >= ENTRY_FRAC * self.target):
       self.phase = "unwinding" if unwinding else "exit"
     elif self.phase == "exit" and unwinding:
       self.phase = "unwinding"
+    if self.phase == "unwinding":
+      self._begin_return("unwinding")
     return False

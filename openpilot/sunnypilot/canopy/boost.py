@@ -1,4 +1,4 @@
-"""Canopy Boost: extra Leaf steering torque, only on the way into a known slow turn.
+"""Canopy Boost: extra Leaf steering torque into a known slow turn, and back out of it.
 
 opendbc's Nissan carcontroller reads CarControllerParams.LKAS_MAX_TORQUE every frame when it
 builds the LKAS message (stock is 1.0 Nm, the CAN field takes 0..2.55). card.py runs in the
@@ -13,10 +13,17 @@ when all of these are positively true:
   - no EPS fault latch, in memory or in the latch file
   - lateral is active
   - a turn is under way with a known size (route, map arms or habit; the bare default is not),
-    from a turn_phase record under 0.2 s old, in its entry phase (before ENTRY_FRAC of the
-    turn, not unwinding) with the turn desire still on
-  - the driver has not pushed on the wheel in the last PUSH_S; a push held longer than PUSH_S
-    ends Boost for the rest of that turn
+    from a turn_phase record under 0.2 s old, either
+      - in its entry phase (before ENTRY_FRAC of the turn, not unwinding) with the turn desire
+        still on, or
+      - in its return phase (from the first sign of unwinding or the desire ending), for at most
+        RETURN_S per turn, while the wheel is still more than RETURN_LAG_DEG further round than
+        the command and more than RETURN_MIN_DEG off centre. Route 5a (Mark, Dec 10 evening:
+        "the wheel doesn't return fast enough"): unwinding at stock, the wheel was >5 deg behind
+        the command in 51% of frames, p90 89 deg. Once the wheel is within RETURN_MIN_DEG of
+        centre the return is over for that turn
+  - the driver has not pushed on the wheel in the last PUSH_S; a push held longer than PUSH_S,
+    in any phase, ends Boost for the rest of that turn
   - the car is rolling (MIN_MS): no extra torque against a tyre that is not turning (a red light
     with the blinker on is a turn's entry too)
   - the speed is under MAX_MPH by the panda's own measure: the highest mean rear wheel speed
@@ -27,9 +34,16 @@ Anything missing, stale, unparsable or raising is stock. A grant lasts GRANT_S: 
 expire_grant() right before every CI.apply, so the controller sees stock once update() stops
 renewing it, whatever the reason.
 
-If the EPS reports a temperature fault while we are set above stock we latch back to stock for
-LATCH_HOLD_S, in a file so a restart cannot clear it: a hot motor is not a place to keep leaning.
-Boost on/off and turn phase changes go to boost.jsonl; assist_torque.jsonl is left as it was.
+Any steerFaultTemporary frame is stock. A fault counts toward the latch only when its first frame
+came while Boost was actually applied (the limit the last LKAS message was built with was above
+stock), with lateral active and above FAULT_MIN_MS; anything else is logged as fault_ignored
+(route 5a: one fault at drive start, 0.68 m/s, lateral off, latched Boost off for the whole
+drive). A counted fault lasting over FAULT_LONG_S, or FAULT_COUNT counted onsets within
+FAULT_WINDOW_S, latches to stock for the rest of the drive (card runs only onroad, so the
+in-memory latch ends with the drive) and writes the latch file, which holds for LATCH_HOLD_S so
+a restart mid-drive cannot clear it.
+Boost on/off, turn phase changes, the return's start/done/timeout and faults go to boost.jsonl;
+assist_torque.jsonl is left as it was.
 """
 import collections
 import json
@@ -44,7 +58,7 @@ CFG_PATH = "/data/canopy/boost_level"
 LEGACY_CFG_PATH = "/data/canopy/assist_level"
 LOG_PATH = "/data/canopy/boost.jsonl"
 LATCH_PATH = "/data/canopy/assist_latch"  # holds the wall time of the last fault latch
-LATCH_HOLD_S = 3600.0  # a latch survives restarts for this long, then re-arms by itself
+LATCH_HOLD_S = 600.0   # a latch survives restarts for this long, then re-arms by itself
 STOCK_NM = 1.0
 MAX_NM = 2.0
 LEVEL_MIN = 1
@@ -58,6 +72,14 @@ GRANT_S = 0.1
 PUSH_S = 0.1
 PUSH_NM = 1.0          # driver torque against the turn this hard counts as a push (the Leaf's STEER_THRESHOLD)
 READ_S = 0.2           # level and latch files are re-read this often
+RETURN_S = 4.0         # the return phase grants for at most this long per turn
+RETURN_LAG_DEG = 3.0   # the wheel further round than the command by more than this: still lagging
+RETURN_MIN_DEG = 10.0  # the wheel this close to centre: the return is done
+FAULT_MIN_MS = 2.0     # a fault under this speed is not counted (a start-up fault)
+FAULT_LONG_S = 0.3     # a counted fault longer than this latches
+FAULT_COUNT = 2        # this many counted onsets
+FAULT_WINDOW_S = 60.0  # within this long latch
+FAULT_LOG_S = 10.0     # fault_ignored is logged at most this often
 DT = 0.01
 
 
@@ -108,6 +130,17 @@ def write_level(level: int, path: str = CFG_PATH, legacy_path: str | None = LEGA
       pass
 
 
+def _round1(x):
+  try:
+    return round(float(x), 1)
+  except Exception:
+    return None
+
+
+def _round(CS, name):
+  return _round1(getattr(CS, name, None))
+
+
 def _nissan_params():
   try:
     from opendbc.car.nissan.values import CarControllerParams
@@ -155,6 +188,13 @@ class Boost:
     self.done_ep = None           # the turn episode Boost has ended for: stays stock until the next one
     self.push_since = None
     self.push_at = None
+    self.ret_ep = None            # the turn whose return Boost is in, since ret_start
+    self.ret_start = None
+    self.ret_over = None          # the turn whose return is done or timed out
+    self.fault_prev = False
+    self.fault_since = None       # onset of the counted fault under way
+    self.fault_onsets = collections.deque()
+    self.fault_logged_at = None
     self.wheel = collections.deque(maxlen=max(1, int(round(PANDA_WINDOW_S / DT))))
     self.target = _nissan_params() if target is None else target
 
@@ -206,7 +246,7 @@ class Boost:
 
   # ---- the grant ----
 
-  def _judge(self, CS, lat_active: bool, now: float) -> tuple[str | None, dict | None]:
+  def _judge(self, CS, lat_active: bool, now: float, cmd) -> tuple[str | None, dict | None]:
     """(None, phase record) when Boost is earned this frame, else (the first reason it is not, record or None)."""
     if not (self.read_at is not None and 0.0 <= now - self.read_at <= READ_S):
       return "stale", None
@@ -216,6 +256,8 @@ class Boost:
       return "latch", None
     if lat_active is not True:
       return "lat", None
+    if CS.steerFaultTemporary:
+      return "fault", None
 
     rec, why = turn_phase.read(self.phase_path, now)
     if rec is None:
@@ -223,7 +265,7 @@ class Boost:
     key = (rec["ep"], rec["phase"])
     if key != self.phase_key:
       self.phase_key = key
-      self._log({"event": "phase", "ep": rec["ep"], "phase": rec["phase"], "side": rec["side"],
+      self._log({"event": "phase", "ep": rec["ep"], "phase": rec["phase"], "why": rec.get("why"), "side": rec["side"],
                  "target": rec["target"], "source": rec["source"], "heading": rec["heading"], "level": self.level})
     side = rec["side"]
     if side == 0 or rec["phase"] == "none":
@@ -231,24 +273,38 @@ class Boost:
     if side not in (-1, 1) or rec["source"] not in turn_phase.KNOWN_SOURCES or \
        not (math.isfinite(rec["target"]) and rec["target"] > 0.0):
       return "target", rec
-    if rec["phase"] != "entry" or rec["desire"] is not True:
-      return "phase", rec
-    if self.done_ep == rec["ep"]:
-      return "push", rec
-
-    # the driver on the wheel: steeringPressed, or driver torque against the turn (left positive)
+    # the driver on the wheel, anywhere in the turn: steeringPressed, or driver torque against the turn (left
+    # positive). Held longer than PUSH_S, Boost is over for the rest of the turn, the return included.
     tq = float(CS.steeringTorque)
     if not math.isfinite(tq):
       return "stale", rec
-    push = bool(CS.steeringPressed) or tq * side < -PUSH_NM
-    if push:
+    if bool(CS.steeringPressed) or tq * side < -PUSH_NM:
       self.push_since = now if self.push_since is None else self.push_since
       self.push_at = now
       if now - self.push_since > PUSH_S:
         self.done_ep = rec["ep"]
+    else:
+      self.push_since = None
+    pushing = self.push_at is not None and 0.0 <= now - self.push_at <= PUSH_S
+
+    ret = rec["phase"] == "return"
+    if not (ret or (rec["phase"] == "entry" and rec["desire"] is True)):
+      return "phase", rec
+    if self.done_ep == rec["ep"]:
       return "push", rec
-    self.push_since = None
-    if self.push_at is not None and now - self.push_at <= PUSH_S:
+    if ret:
+      if self.ret_over == rec["ep"]:
+        return "return_over", rec
+      if self.ret_ep != rec["ep"]:
+        self.ret_ep, self.ret_start = rec["ep"], now
+        self._log({"event": "return_start", "ep": rec["ep"], "why": rec.get("why"),
+                   "angle": _round(CS, "steeringAngleDeg"), "cmd": _round1(cmd)})
+      if now - self.ret_start > RETURN_S:
+        self.ret_over = rec["ep"]
+        self._log({"event": "return_timeout", "ep": rec["ep"], "angle": _round(CS, "steeringAngleDeg"),
+                   "cmd": _round1(cmd)})
+        return "return_timeout", rec
+    if pushing:
       return "push", rec
 
     # the panda's speed: the highest mean rear wheel speed over its window, plus a little acceleration
@@ -260,13 +316,65 @@ class Boost:
       return "speed", rec
     if self.wheel[-1] < MIN_MS:
       return "stopped", rec
+
+    if ret:
+      angle = float(getattr(CS, "steeringAngleDeg", math.nan))
+      cmd = math.nan if cmd is None else float(cmd)
+      if not (math.isfinite(angle) and math.isfinite(cmd)):
+        return "angle", rec
+      if abs(angle) <= RETURN_MIN_DEG:
+        self.ret_over = rec["ep"]
+        self._log({"event": "return_done", "ep": rec["ep"], "angle": round(angle, 1), "cmd": round(cmd, 1),
+                   "s": round(now - self.ret_start, 2)})
+        return "return_done", rec
+      if (angle - cmd) * side <= RETURN_LAG_DEG:
+        return "caught_up", rec
     return None, rec
 
-  def update(self, CS, lat_active: bool) -> float:
-    """Once per card frame, before CI.apply. Returns the LKAS torque limit written (stock on any doubt)."""
+  def _latch(self, why: str, CS) -> None:
+    self._log({"event": "fault_latch", "why": why, "level": self.level, "nm": level_to_nm(self.level),
+               "v": round(float(CS.vEgo), 2)})
+    self.latched = True
+    self._write_latch()
+
+  def _faults(self, CS, lat_active: bool, applied: bool, now: float) -> None:
+    """Count steerFaultTemporary only when it starts under real Boost (see the module doc); latch on a long one or a
+    second within FAULT_WINDOW_S."""
+    fault = bool(CS.steerFaultTemporary)
+    onset, self.fault_prev = fault and not self.fault_prev, fault
+    if not fault:
+      self.fault_since = None
+      return
+    if onset:
+      v = float(CS.vEgo)
+      why = None if applied else "not_boosted"
+      why = why or (None if lat_active is True else "lat_off")
+      why = why or (None if math.isfinite(v) and v > FAULT_MIN_MS else "slow")
+      if why is not None:
+        if self.fault_logged_at is None or not (0.0 <= now - self.fault_logged_at < FAULT_LOG_S):
+          self.fault_logged_at = now
+          self._log({"event": "fault_ignored", "why": why, "v": round(v, 2), "lat_active": bool(lat_active)})
+        return
+      self.fault_since = now
+      while self.fault_onsets and now - self.fault_onsets[0] > FAULT_WINDOW_S:
+        self.fault_onsets.popleft()
+      self.fault_onsets.append(now)
+      self._log({"event": "fault", "onsets": len(self.fault_onsets), "v": round(v, 2)})
+      if len(self.fault_onsets) >= FAULT_COUNT and not self.latched:
+        self._latch("onsets", CS)
+    elif self.fault_since is not None and now - self.fault_since > FAULT_LONG_S and not self.latched:
+      self._latch("long", CS)
+
+  def update(self, CS, lat_active: bool, cmd: float | None = None) -> float:
+    """Once per card frame, before CI.apply. cmd: this frame's commanded wheel angle (actuators.steeringAngleDeg),
+    for the return. Returns the LKAS torque limit written (stock on any doubt)."""
     now = None
     try:
       now = self.clock()
+      try:   # what the last LKAS message was built with: expire_grant ran right before that CI.apply
+        applied = self.target is not None and float(self.target.LKAS_MAX_TORQUE) > STOCK_NM
+      except Exception:
+        applied = True   # unknown: count the fault
       try:
         raw, v_ego = float(CS.vEgoRaw), float(CS.vEgo)
         if math.isfinite(raw) and math.isfinite(v_ego):
@@ -277,15 +385,9 @@ class Boost:
         self.wheel.clear()
       self._read_files(now)
 
-      # A fault while we are set above stock latches back to stock, whether or not lateral is
-      # active right now, and the latch is written to a file so a restart cannot clear it.
-      if CS.steerFaultTemporary and self.level > LEVEL_MIN and not self.latched:
-        self._log({"event": "fault_latch", "level": self.level, "nm": level_to_nm(self.level),
-                   "v": round(float(CS.vEgo), 2), "lat_active": bool(lat_active)})
-        self.latched = True
-        self._write_latch()
+      self._faults(CS, lat_active, applied, now)
 
-      why, rec = self._judge(CS, lat_active, now)
+      why, rec = self._judge(CS, lat_active, now, cmd)
       nm = min(MAX_NM, max(STOCK_NM, level_to_nm(self.level))) if why is None else STOCK_NM
       if nm <= STOCK_NM:
         why = why or "level"
