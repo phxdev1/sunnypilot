@@ -518,7 +518,10 @@ class SelfdriveD:
         self.params.put('LongitudinalPersonality', self.personality)
         self.events.add(EventName.personalityChanged)
 
-    self.icbm.run(CS, self.sm['carControl'], self.sm['longitudinalPlanSP'], self.is_metric)
+    # Canopy: ICBM holds the set speed on a dead, invalid or stale plan (Mark, Dec 10)
+    plan_ok = self.sm.alive['longitudinalPlanSP'] and self.sm.valid['longitudinalPlanSP']
+    plan_age = (self.sm.frame - self.sm.recv_frame['longitudinalPlanSP']) * DT_CTRL
+    self.icbm.run(CS, self.sm['carControl'], self.sm['longitudinalPlanSP'], self.is_metric, plan_ok, plan_age)
 
   def data_sample(self):
     _car_state = messaging.recv_one(self.car_state_sock)

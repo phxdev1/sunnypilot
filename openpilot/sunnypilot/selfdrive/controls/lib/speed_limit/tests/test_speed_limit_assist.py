@@ -251,6 +251,18 @@ class TestSpeedLimitAssist(OpenpilotTestCase):
                     0, SPEED_LIMITS['city'], True, 0, self.events_sp)
     assert self.sla.output_v_target == SPEED_LIMITS['city']
 
+  def test_zero_plan_target_does_not_latch_held_limit(self):
+    # Canopy: a plan frame of 0 (forceDecel, route 59 931 s) is no target. Kept, it capped the held
+    # limit at 0 and the plan could never climb back.
+    self.initialize_active_state(SPEED_LIMITS['city'])
+    self.sla.note_plan_target(SPEED_LIMITS['city'])
+    self.sla.note_plan_target(0.)
+    assert self.sla.plan_target_prev == SPEED_LIMITS['city']
+
+    self.sla.update(True, False, SPEED_LIMITS['city'], 0, SPEED_LIMITS['city'],
+                    0, SPEED_LIMITS['city'], True, 0, self.events_sp)
+    assert self.sla.output_v_target > 0
+
   def test_distance_based_adapting(self):
     self.sla.state = SpeedLimitAssistState.adapting
     self.sla.v_cruise_cluster_prev = self.pcm_long_max_set_speed

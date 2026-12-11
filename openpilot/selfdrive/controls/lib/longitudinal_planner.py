@@ -55,8 +55,6 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
     v_ego = sm['carState'].vEgo
     v_cruise_kph = min(sm['carState'].vCruise, V_CRUISE_MAX)
     v_cruise = v_cruise_kph * CV.KPH_TO_MS
-    if sm['controlsState'].forceDecel:
-      v_cruise = 0.0
 
     long_control_off = sm['controlsState'].longControlState == LongCtrlState.off
 
@@ -79,6 +77,10 @@ class LongitudinalPlanner(LongitudinalPlannerSP):
 
     # Get new v_cruise and a_target from Smart Cruise Control and Speed Limit Assist
     v_cruise, self.output_a_target = LongitudinalPlannerSP.update_targets(self, sm, self.v_desired_filter.x, self.output_a_target, v_cruise)
+    # Canopy: forceDecel stops the MPC only. Zeroed before the targets it was published as vTarget 0 and
+    # ICBM pressed SET- at 24 mph on a 40 ms locationd blip (route 59, 931 s, Dec 10).
+    if sm['controlsState'].forceDecel:
+      v_cruise = 0.0
 
     self.mpc.set_weights(prev_accel_constraint, personality=sm['selfdriveState'].personality)
     if self.CP.openpilotLongitudinalControl:

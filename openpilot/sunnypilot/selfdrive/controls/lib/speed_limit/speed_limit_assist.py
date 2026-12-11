@@ -147,8 +147,10 @@ class SpeedLimitAssist:
       events_sp.add(EventNameSP.speedLimitActive)
 
   def note_plan_target(self, v_target: float) -> None:
-    """Canopy: the planner's combined target (min of cruise, curves, this) after each frame."""
-    self.plan_target_prev = v_target
+    """Canopy: the planner's combined target (min of cruise, curves, this) after each frame. A target of 0
+    is no target: kept, it would cap the held limit at 0 (get_v_target_from_control) and latch there."""
+    if v_target > 0.:
+      self.plan_target_prev = v_target
 
   @property
   def _live_adj_ms(self) -> float:
