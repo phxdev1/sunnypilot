@@ -1,0 +1,48 @@
+{
+ "format": 1,
+ "speed_bp": [
+  0.0,
+  4.0,
+  8.0,
+  13.4
+ ],
+ "lead_max_deg": 10.0,
+ "entry": {
+  "tau": [
+   0.0,
+   0.45,
+   0.2,
+   0.0
+  ],
+  "gap": [
+   0.0,
+   0.0,
+   0.0,
+   0.0
+  ],
+  "torque_behind_deg": 3.0
+ },
+ "return": {
+  "tau": [
+   0.0,
+   0.3,
+   0.0,
+   0.0
+  ],
+  "gap": [
+   0.0,
+   0.0,
+   1.0,
+   0.0
+  ],
+  "torque_behind_deg": 3.0
+ },
+ "trained": {
+  "on": "2026-12-16",
+  "code": "Forge /opt/leaf-can/turn_model/src (tune.py mlp)",
+  "plant": "mlp 16x16, one step 50 ms",
+  "train_drives": "61 oldest drives with turns",
+  "held_out": "00000064..00000074 (15 drives)",
+  "eval": "/opt/leaf-can/turn_model/final_eval.json"
+ }
+}

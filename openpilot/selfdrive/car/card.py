@@ -30,6 +30,10 @@ try:
   from openpilot.sunnypilot.canopy.boost import Boost, expire_grant
 except Exception:
   Boost = expire_grant = None
+try:
+  from openpilot.sunnypilot.canopy.turn_model import TurnModel, narrow as narrow_torque
+except Exception:
+  TurnModel = narrow_torque = None
 
 REPLAY = "REPLAY" in os.environ
 
@@ -132,6 +136,8 @@ class Car:
 
     # Canopy Boost: extra Leaf torque into a known slow turn, stock otherwise (canopy/boost.py)
     self.boost = Boost() if Boost is not None and self.CP.brand == "nissan" else None
+    # Canopy turn model: a learned lead on the angle and a narrower Boost, off unless /data/canopy/turn_model_on
+    self.turn_model = TurnModel() if TurnModel is not None and self.boost is not None else None
 
     self.CP.alternativeExperience = 0
     # mads
@@ -298,7 +304,20 @@ class Car:
         except Exception:
           expire_grant(self.boost, float("inf"))   # any failure: stock now
         expire_grant(self.boost)
-      self.last_actuators_output, can_sends = self.CI.apply(CC, convert_carControlSP(CC_SP), now_nanos)
+      CC_out = CC
+      if self.turn_model is not None:
+        # after Boost: it can only lower Boost's limit toward stock and lead the angle inside its own clamp
+        try:
+          cmd = CC.actuators.steeringAngleDeg
+          cmd_out, nm = self.turn_model.update(CS, CC.latActive, cmd, self.boost, self.boost.target.LKAS_MAX_TORQUE)
+          narrow_torque(self.boost, nm)
+          if cmd_out != cmd:
+            CC_out = CC.as_builder()
+            CC_out.actuators.steeringAngleDeg = cmd_out
+        except Exception:
+          CC_out = CC
+          expire_grant(self.boost, float("inf"))
+      self.last_actuators_output, can_sends = self.CI.apply(CC_out, convert_carControlSP(CC_SP), now_nanos)
       self.pm.send('sendcan', can_list_to_can_capnp(can_sends, msgtype='sendcan', valid=CS.canValid))
 
       self.CC_prev = CC
