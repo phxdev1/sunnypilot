@@ -31,9 +31,9 @@ try:
 except Exception:
   Boost = expire_grant = None
 try:
-  from openpilot.sunnypilot.canopy.turn_model import TurnModel, narrow as narrow_torque
+  from openpilot.sunnypilot.canopy.turn_model import TurnModel, apply_led
 except Exception:
-  TurnModel = narrow_torque = None
+  TurnModel = apply_led = None
 
 REPLAY = "REPLAY" in os.environ
 
@@ -304,20 +304,13 @@ class Car:
         except Exception:
           expire_grant(self.boost, float("inf"))   # any failure: stock now
         expire_grant(self.boost)
-      CC_out = CC
+      CC_SP_out = convert_carControlSP(CC_SP)
       if self.turn_model is not None:
-        # after Boost: it can only lower Boost's limit toward stock and lead the angle inside its own clamp
-        try:
-          cmd = CC.actuators.steeringAngleDeg
-          cmd_out, nm = self.turn_model.update(CS, CC.latActive, cmd, self.boost, self.boost.target.LKAS_MAX_TORQUE)
-          narrow_torque(self.boost, nm)
-          if cmd_out != cmd:
-            CC_out = CC.as_builder()
-            CC_out.actuators.steeringAngleDeg = cmd_out
-        except Exception:
-          CC_out = CC
-          expire_grant(self.boost, float("inf"))
-      self.last_actuators_output, can_sends = self.CI.apply(CC_out, convert_carControlSP(CC_SP), now_nanos)
+        # after Boost: it can only lower Boost's limit toward stock and lead the angle inside its own clamp; anything
+        # wrong with the led frame is sent again stock (canopy/turn_model.py apply_led)
+        self.last_actuators_output, can_sends = apply_led(self.CI, CS, CC, CC_SP_out, now_nanos, self.turn_model, self.boost)
+      else:
+        self.last_actuators_output, can_sends = self.CI.apply(CC, CC_SP_out, now_nanos)
       self.pm.send('sendcan', can_list_to_can_capnp(can_sends, msgtype='sendcan', valid=CS.canValid))
 
       self.CC_prev = CC

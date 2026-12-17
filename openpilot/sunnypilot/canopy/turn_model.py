@@ -108,6 +108,42 @@ def narrow(boost, nm) -> None:
     pass
 
 
+def apply_led(CI, CS, CC, CC_SP, now_nanos, model, boost):
+  """card.py's CI.apply with the turn model in it, after Boost.update and expire_grant. Returns what CI.apply returns.
+
+  The led command goes to the controller as a reader, like the carControl card got: the Nissan controller calls
+  actuators.as_builder(), which a builder does not have (Dec 17: a builder here killed card on the first led frame).
+  The model can never take card down: an error in it is stock for the frame, and CI.apply failing on a led CarControl
+  latches the model off for the drive, puts Boost to stock and sends the same frame again with card's own CarControl.
+  Only CI.apply failing on that original CarControl raises, as it would without the model."""
+  from openpilot.sunnypilot.canopy.boost import expire_grant
+  CC_out = CC
+  try:
+    cmd = CC.actuators.steeringAngleDeg
+    cmd_out, nm = model.update(CS, CC.latActive, cmd, boost, boost.target.LKAS_MAX_TORQUE)
+    narrow(boost, nm)
+    if cmd_out != cmd:
+      led = CC.as_builder()
+      led.actuators.steeringAngleDeg = cmd_out
+      CC_out = led.as_reader()
+  except Exception:
+    CC_out = CC
+    expire_grant(boost, float("inf"))
+  if CC_out is CC:
+    return CI.apply(CC, CC_SP, now_nanos)
+  try:
+    return CI.apply(CC_out, CC_SP, now_nanos)
+  except Exception:
+    try:
+      model.latched = True
+      model._stock("apply")
+      model.applied = 0.0
+    except Exception:
+      pass
+    expire_grant(boost, float("inf"))
+    return CI.apply(CC, CC_SP, now_nanos)
+
+
 def enabled(path: str = ENABLE_PATH) -> bool:
   try:
     with open(path, encoding="utf-8") as f:
