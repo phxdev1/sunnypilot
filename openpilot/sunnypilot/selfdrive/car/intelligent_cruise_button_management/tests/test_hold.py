@@ -70,6 +70,11 @@ class TestHappyPath:
     engage(icbm, 65, 65)
     assert drive(icbm, 65, plan(40, LongitudinalPlanSource.sccMap), 2) == SendButtonState.decrease
 
+  def test_big_drop_for_a_canopy_turn_is_followed(self, icbm):
+    """Canopy turn slow first asks for the car's own speed, which can be far under the set speed."""
+    engage(icbm, 65, 65)
+    assert drive(icbm, 65, plan(40, LongitudinalPlanSource.canopyTurn), 2) == SendButtonState.decrease
+
   def test_lower_set_after_reengage_is_not_a_jump(self, icbm):
     engage(icbm, 65, 65)
     icbm.run(car_state(65), car.CarControl(enabled=False), plan(65), False)

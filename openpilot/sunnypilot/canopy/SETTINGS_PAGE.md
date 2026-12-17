@@ -37,9 +37,15 @@ On/off flag files in /data/canopy (no file = default):
   intersection ahead leans the model's desire (Dec 8). Default on; control.
 - curve_regen_off: curve regen, set speed down or a cruise cancel (e-Pedal regen) for curves ahead (Dec 8).
   Default on; control. Shadow: its gate "curve_regen" in gates.json starts closed, closed = log only.
+- turn_slow_off: turn slow, for a learned turn on the route (corner speed from 2+ passes) walks the set speed down
+  toward it through ICBM, never under 20 mph, never a jump (Dec 17). Default on; control. Live, no gate. Gas or
+  brake ends it for that turn.
+- turn_cancel_off: turn cancel, under turn slow: for a learned turn slower than 20 mph, at 25 mph or less, cancels
+  ProPILOT once, just as e-Pedal's measured regen would reach the corner speed at the corner (Dec 17). Not with a
+  lead inside regen's stopping distance. Nothing resumes cruise afterward. Default on; control.
 Values:
-- boost_level (older name assist_level): Boost 1-5 (1 = stock 1.0 Nm, 5 = 2.0 Nm), only into a known turn
-  under 18 mph and back out of it while the wheel lags the command (canopy/boost.py). Default 1.
+- boost_level (older name assist_level): Boost 1-5 (1 = stock 1.0 Nm, 5 = 2.0 Nm), under 18 mph into any turn
+  while the wheel lags the command (Dec 17), and back out of a known one (canopy/boost.py). Default 1.
 - gates.json "params": lane change auto 50 mph / nudge 25 / lane turn max 19, trouble spot heads-up 9 s / 50 m / 2 passes, lead bar 0.8, Zia quiet 5 s.
   Written by Forge (gate thread); read-only on the page.
 - params_in_use.json: what the comma actually used last drive. Read-only.

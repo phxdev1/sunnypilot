@@ -88,8 +88,9 @@ def test_unknown_key_raises():
 def test_flags_order_and_control():
   assert [f.key for f in FLAGS] == ["hud", "look_ahead", "lead_classifier", "parking_release",
                                     "blinker_intent", "forge_route", "turn_release", "route_turn",
-                                    "route_turn_habits", "curve_regen"]
-  assert [f.control for f in FLAGS] == [False, False, False, True, False, False, True, True, True, True]
+                                    "route_turn_habits", "curve_regen", "turn_slow",
+                                    "turn_cancel"]
+  assert [f.control for f in FLAGS] == [False, False, False, True, False, False, True, True, True, True, True, True]
   assert all(isinstance(f, FlagSwitch) for f in FLAGS)
   with pytest.raises(Exception):
     FLAGS[0].title = "changed"  # frozen

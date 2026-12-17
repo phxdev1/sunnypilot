@@ -168,8 +168,9 @@ class LongitudinalPlannerSP:
     except Exception:
       cloudlog.exception("canopy trouble spot failed")
 
-    # Canopy: curve regen, SHADOW ONLY. Plans set speed down or a cruise cancel (e-Pedal regen) for the
-    # curve ahead and checks every cancel's regen; logs and publishes, its outputs are not read yet.
+    # Canopy: curve regen. Curves are SHADOW ONLY: plans set speed down or a cruise cancel (e-Pedal regen) for
+    # the curve ahead and checks every cancel's regen; logs and publishes. Turns are live (turn_slow): for a
+    # learned turn on the route its set speed goes in the targets below (canopyTurn), which ICBM chases.
     # e-Pedal off sounds (once per drive); can't make this curve is logged only.
     try:
       self.curve_regen.update_sm(sm, v_cruise_cluster)
@@ -195,6 +196,9 @@ class LongitudinalPlannerSP:
       LongitudinalPlanSource.sccMap: (self.scc.map.output_v_target, self.scc.map.output_a_target),
       LongitudinalPlanSource.speedLimitAssist: (self.sla.output_v_target, self.sla.output_a_target),
     }
+    turn_v = self.curve_regen.turn_slow.set_speed_out
+    if turn_v is not None:
+      targets[LongitudinalPlanSource.canopyTurn] = (turn_v, a_ego)
 
     self.source = min(targets, key=lambda k: targets[k][0])
     self.output_v_target, self.output_a_target = targets[self.source]

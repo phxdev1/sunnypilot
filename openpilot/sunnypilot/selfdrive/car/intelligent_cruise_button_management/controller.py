@@ -27,7 +27,8 @@ INACTIVE_TIMER = 0.4
 # press SET- at 24 mph. With any of these, send nothing and leave his set speed where it is.
 PLAN_MAX_AGE = 0.3  # s; plannerd gaps run 170-280 ms
 MAX_DROP = 4.5  # m/s, ~10 mph; a bigger fall in one plan step needs a new limit or a curve to explain it
-CURVE_SOURCES = (LongitudinalPlanSource.sccVision, LongitudinalPlanSource.sccMap)
+# Canopy turn slow first asks for the car's own speed, which can be well under the set speed: not a bad target
+CURVE_SOURCES = (LongitudinalPlanSource.sccVision, LongitudinalPlanSource.sccMap, LongitudinalPlanSource.canopyTurn)
 
 
 SEND_BUTTONS = {

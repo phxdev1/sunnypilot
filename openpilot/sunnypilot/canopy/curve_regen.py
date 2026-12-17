@@ -30,6 +30,7 @@ import os
 import threading
 import time
 
+from openpilot.sunnypilot.canopy import cruise_cancel
 from openpilot.sunnypilot.canopy import route_turn_curve as curve
 from openpilot.sunnypilot.canopy.merge_up import plan_curve_point
 from openpilot.sunnypilot.canopy.route_turn import M_PER_DEG_LAT, MATCH_PATH, desire_for_slug
@@ -65,6 +66,22 @@ FLAG_REFRESH_S = 1.0
 V_CRUISE_UNSET = 250. / 3.6   # m/s; ICBM's unset cluster speed is 255 km/h
 CORNER_V = 15. * MS_PER_MPH   # m/s at an intersection turn's point until the spot has learned his
 TURN_SKIP_M = curve.HALF_M + 5.  # route stations this close to a turn's point are the corner, not a curve
+TURN_FLAG = "turn_slow"       # TurnSlow, live for learned intersection turns
+TURN_NEW_M = 30.              # the corner ahead moving away by more than this is the next turn
+TURN_GONE_S = 2.0             # a turn with no corner ahead for this long is over
+SET_GAP = 5. * MS_PER_MPH     # the set speed never more than this under the car's speed
+TURN_MIN_SET_MPH = 20.        # ICBM's lowest set speed (imperial; its helpers.get_minimum_set_speed)
+CANCEL_FLAG = "turn_cancel"   # TurnSlow's cruise cancel, under the turn_slow flag
+# ProPILOT cancelled with feet off, e-Pedal on (all drives to 0x77: 6 clean cancels, one from 33 mph down to 11;
+# turn-fix-data/epedal): no step, regen builds in two stages. About CANCEL_A1 by CANCEL_T1, held to CANCEL_T2,
+# then up to CANCEL_A2 by CANCEL_T3. Jerk p95 2.2 m/s^3, max 3.1. With no pedal after, it regens to a full stop.
+CANCEL_T0 = 0.3               # s, cancel to the first regen (cruise drops 0.05-0.08 s after the press)
+CANCEL_T1, CANCEL_A1 = 1.0, 0.45
+CANCEL_T2 = 2.7
+CANCEL_T3, CANCEL_A2 = 4.0, 1.7   # m/s^2: 1.67-1.73 measured at 10-20 mph
+CANCEL_MAX_MPH = 25.          # only from here down, where that low-speed regen was measured
+CANCEL_LATE_M = 3.            # past the cancel point by more than this: too late, no cancel
+CANCEL_HOLD_S = 0.5           # CANCEL is pressed at most this long
 
 
 def target_speed(k: float) -> float:
@@ -234,25 +251,183 @@ class RouteCurve:
   def corner(self, v_ego, now, wall):
     """(corner speed m/s, metres ahead) of the next intersection turn, or None. The speed is his learned one
     at that spot, else CORNER_V."""
+    nxt = self.next_turn(v_ego, now, wall)
+    return None if nxt is None else (nxt[0] if nxt[0] is not None else CORNER_V, nxt[1])
+
+  def next_turn(self, v_ego, now, wall):
+    """(his learned corner speed m/s or None, metres ahead) of the next intersection turn, or None."""
     s0 = self._s0(v_ego, now, wall)
     if s0 is None:
       return None
     for ts, cv in sorted(self.turns):
       if ts - s0 > 0.:
-        return (cv if cv is not None else CORNER_V, ts - s0)
+        return (cv, ts - s0)
     return None
 
 
-def _flag_on(base_dir):
+def cancel_decel(t: float) -> float:
+  """The measured regen (m/s^2) t s after a ProPILOT cancel with feet off."""
+  if t < CANCEL_T0:
+    return 0.
+  if t < CANCEL_T1:
+    return CANCEL_A1 * (t - CANCEL_T0) / (CANCEL_T1 - CANCEL_T0)
+  if t < CANCEL_T2:
+    return CANCEL_A1
+  if t < CANCEL_T3:
+    return CANCEL_A1 + (CANCEL_A2 - CANCEL_A1) * (t - CANCEL_T2) / (CANCEL_T3 - CANCEL_T2)
+  return CANCEL_A2
+
+
+def cancel_distance(v: float, vt: float, dt: float = 0.02) -> float:
+  """Metres a cancel at v (m/s) takes to slow to vt on the measured regen."""
+  t = d = 0.
+  while v > vt:
+    if t > 60.:
+      return float("inf")
+    v -= cancel_decel(t) * dt
+    d += max(v, 0.) * dt
+    t += dt
+  return d
+
+
+class TurnSlow:
+  """Live, turns only (Mark, Dec 17): slow for the route's next intersection turn where he has taught it a corner
+  speed (route_turn_learn corner_v, 2+ passes), through ProPILOT's own set speed; curves stay shadow.
+
+  The set speed comes down to the car's own speed, then walks down like SetSpeedRamp toward the corner speed:
+  never rising, falling at most SET_DECEL a second and never more than SET_GAP below the car's speed, so ProPILOT
+  only ever has a small gap to close and slows at its own gentle rate. ICBM sets nothing under its minimum (TURN_MIN_SET_MPH), so that is the
+  floor. Measured: after an ICBM set-speed drop ProPILOT starts slowing in 0.14 s and averages 0.75 m/s^2. Once
+  the corner is behind, the target goes and ICBM brings the set speed back to the cruise speed.
+
+  Cancel (Mark, Dec 17 06:49, flag turn_cancel): for a corner slower than the set speed can go, at CANCEL_MAX_MPH
+  or less, press ProPILOT's CANCEL once, at the frame the measured regen (cancel_distance) just reaches the corner
+  speed at the corner: never earlier, and not at all once more than CANCEL_LATE_M past that point. MADS keeps
+  steering. Not with a lead inside the distance that regen needs to stop from here. A car behind is not observable
+  on this Leaf (the blind spot bits cover the side zones only). With no pedal after the corner e-Pedal regens on to
+  a stop; Canopy presses nothing to resume: ICBM sends no button while cruise is off, and ProPILOT refused SET/RES
+  under 17 mph with no lead (0 of 16), so his pedal and his own SET/RES take it from there.
+
+  Driver gas or brake at any point ends the plan for that turn, cancel included. Only with cruise on: with it off
+  there is nothing to act through (routes 64-77: on at 1 of 237 slow turn approaches). set_speed_out is the
+  target for the planner, None when there is none; cancel_out asks controlsd for CANCEL (canopy/cruise_cancel)."""
+
+  def __init__(self):
+    self.ramp = SetSpeedRamp()
+    self.v = None              # the set speed asked for last in this turn
+    self.turn = None           # the turn under way: {"id", "d", "vt", "driver", "t_gone"}
+    self._n = 0
+    self.set_speed_out = None
+    self.cancel_out = False    # press ProPILOT's CANCEL this frame
+    self.last = None           # this frame's record, when acting or blocked
+
+  def _track(self, now, nxt):
+    """Keep self.turn on the turn ahead; a new one when the corner ahead jumps away (the next turn)."""
+    if nxt is None or nxt[0] is None:
+      if self.turn is not None:
+        self.turn["t_gone"] = now if self.turn["t_gone"] is None else self.turn["t_gone"]
+        if now - self.turn["t_gone"] >= TURN_GONE_S:
+          self.turn, self.v = None, None
+      return None
+    vt, d = nxt
+    if self.turn is None or d > self.turn["d"] + TURN_NEW_M:
+      self._n += 1
+      self.turn = {"id": self._n, "d": d, "vt": vt, "driver": None, "t_gone": None, "cancel_t": None,
+                   "cancel_done": None}
+      self.ramp.reset()
+      self.v = None
+    self.turn.update(d=d, vt=vt, t_gone=None)
+    return self.turn
+
+  def update(self, now, dt, v_ego, v_cruise, cruise_on, brake, gas, nxt, min_set, lead_d=None, cancel_on=False):
+    """nxt: (learned corner speed m/s or None, metres ahead) of the route's next intersection turn, or None.
+    min_set: ICBM's lowest set speed, m/s. lead_d: the lead's distance (m) or None. cancel_on: the cancel may act.
+    Returns this frame's record, or None when there is no turn to act on."""
+    self.set_speed_out, self.cancel_out, self.last = None, False, None
+    turn = self._track(now, nxt)
+    if turn is None:
+      return None
+    if (brake or gas) and turn["driver"] is None:
+      turn["driver"] = "brake" if brake else "gas"
+    if turn["cancel_t"] is not None:     # pressing CANCEL: until cruise drops, CANCEL_HOLD_S at most
+      self.cancel_out = cruise_on and now - turn["cancel_t"] < CANCEL_HOLD_S and turn["driver"] is None
+      return None
+    rec = {"turn": turn["id"], "dist": round(turn["d"], 1), "v_target": round(turn["vt"], 2),
+           "mph": round(v_ego / MS_PER_MPH, 1)}
+    if turn["vt"] >= v_ego:
+      return None
+    if turn["driver"] is not None:
+      rec["blocked"] = "driver_" + turn["driver"]
+    elif not cruise_on:
+      rec["blocked"] = "cruise_off"
+    if "blocked" in rec:
+      self.ramp.reset()
+      self.v = None
+      self.last = rec
+      return rec
+
+    if not 0. < v_cruise < V_CRUISE_UNSET:
+      rec["set_blocked"] = "no_set_speed"
+    elif v_cruise <= min_set:
+      rec["set_blocked"] = "at_min_set"
+    else:
+      # the ramp starts at the car's own speed (no slowing in that), walks down at most SET_DECEL a second; the
+      # floor follows the car down; never rises in a turn
+      if self.ramp.v is None:
+        self.ramp.v = min(v_cruise, max(v_ego, min_set))
+      sv = max(self.ramp.step(v_cruise, turn["vt"], turn["d"], v_ego, dt), min_set, v_ego - SET_GAP)
+      sv = min(sv, v_cruise, self.v if self.v is not None else sv)
+      self.v = sv
+      rec["set_mph"] = round(sv / MS_PER_MPH, 1)
+      self.set_speed_out = sv
+
+    why = self._cancel_blocked(v_ego, turn, min_set, lead_d, cancel_on)
+    if why is None:
+      need = cancel_distance(v_ego, turn["vt"])
+      rec["cancel_m"] = round(need, 1)
+      if turn["d"] > need:
+        why = "not_yet"
+      elif turn["d"] < need - CANCEL_LATE_M:
+        why = "late"
+        turn["cancel_done"] = "late"
+      else:
+        turn["cancel_t"], turn["cancel_done"] = now, "sent"
+        self.cancel_out = True
+        rec["cancel"] = True
+    if why is not None and why != "off":
+      rec["cancel_blocked"] = why
+    if "set_blocked" in rec and not self.cancel_out and why in ("off", "above_min_set"):
+      rec["blocked"] = rec["set_blocked"]
+    self.last = rec
+    return rec
+
+  @staticmethod
+  def _cancel_blocked(v_ego, turn, min_set, lead_d, cancel_on):
+    if not cancel_on:
+      return "off"
+    if turn["vt"] >= min_set:
+      return "above_min_set"     # the set speed alone gets there
+    if turn["cancel_done"] is not None:
+      return turn["cancel_done"]
+    if v_ego > CANCEL_MAX_MPH * MS_PER_MPH:
+      return "fast"
+    # after a cancel only e-Pedal slows the car, and ProPILOT no longer follows the lead: if it stopped, regen
+    # alone must stop us short of it
+    if lead_d is not None and not lead_d > cancel_distance(v_ego, 0.):
+      return "lead"
+    return None
+
+
+def _flag_on(base_dir, key=FEATURE):
   try:
     from openpilot.sunnypilot.canopy.settings_store import flag
-    return flag(FEATURE).get(base_dir)
+    return flag(key).get(base_dir)
   except Exception:
-    return True
+    return key == FEATURE   # an unreadable switch: curves keep logging, turns do nothing
 
 
 class CurveRegen:
-  def __init__(self, gates=None, base_dir=None, route=None, match_path=None):
+  def __init__(self, gates=None, base_dir=None, route=None, match_path=None, cancel_path=None):
     self.base_dir = base_dir
     self.route = route if route is not None else RouteCurve(match_path)
     self.gates = gates
@@ -266,7 +441,12 @@ class CurveRegen:
         self.gates = None
     self.ramp = SetSpeedRamp()
     self.check = RegenCheck()
+    self.turn_slow = TurnSlow()
     self.on = True
+    self.turn_on = False
+    self.cancel_on = False
+    self.cancel_path = cancel_path or cruise_cancel.PATH
+    self._turn_t = None
     self._next_flag = -1e9
     self._last_t = None
     self._cruise_was = False
@@ -294,16 +474,46 @@ class CurveRegen:
 
   def update_sm(self, sm, v_cruise, now=None, wall=None):
     """Plannerd hook: pull this frame's inputs off the SubMaster. v_cruise is the cluster set speed (m/s)."""
+    self.turn_slow.set_speed_out, self.turn_slow.cancel_out = None, False   # nothing carries over from a frame that raised
     cs, model, lead = sm['carState'], sm['modelV2'], sm['radarState'].leadOne
     now = time.monotonic() if now is None else now
     plan = plan_curve_point(model)
     wall = time.time() if wall is None else wall
     route = self.route.ahead(cs.vEgo, now, wall) if self.on else None
     corner = self.route.corner(cs.vEgo, now, wall) if self.on else None
-    return self.update(now, v_ego=cs.vEgo, a_ego=cs.aEgo, v_cruise=v_cruise, cruise_on=cs.cruiseState.enabled,
-                       brake=cs.brakePressed, gas=cs.gasPressed,
-                       lane_changing=str(model.meta.laneChangeState) != "off",
-                       lead_d=lead.dRel if lead.present else None, plan=plan, route=route, corner=corner)
+    rec = self.update(now, v_ego=cs.vEgo, a_ego=cs.aEgo, v_cruise=v_cruise, cruise_on=cs.cruiseState.enabled,
+                      brake=cs.brakePressed, gas=cs.gasPressed,
+                      lane_changing=str(model.meta.laneChangeState) != "off",
+                      lead_d=lead.dRel if lead.present else None, plan=plan, route=route, corner=corner)
+    nxt = self.route.next_turn(cs.vEgo, now, wall) if self.turn_on else None
+    self.update_turn(now, v_ego=cs.vEgo, v_cruise=v_cruise, cruise_on=cs.cruiseState.enabled,
+                     brake=cs.brakePressed, gas=cs.gasPressed, nxt=nxt, lead_d=lead.dRel if lead.present else None)
+    return rec
+
+  def update_turn(self, now, v_ego, v_cruise, cruise_on, brake, gas, nxt, lead_d=None):
+    """TurnSlow for this frame (flag turn_slow, its cancel also turn_cancel); its set speed is
+    turn_slow.set_speed_out, and a cancel is requested through canopy/cruise_cancel. Never raises."""
+    try:
+      dt = 0. if self._turn_t is None else now - self._turn_t
+      self._turn_t = now
+      if not (self.on and self.turn_on):
+        self.turn_slow = TurnSlow()
+        return None
+      rec = self.turn_slow.update(now, dt, v_ego, v_cruise, cruise_on, brake, gas, nxt,
+                                  TURN_MIN_SET_MPH * MS_PER_MPH, lead_d=lead_d, cancel_on=self.cancel_on)
+      if self.turn_slow.cancel_out:
+        cruise_cancel.request(self.turn_slow.turn["id"], self.cancel_path)
+      if rec is not None and _log_decision is not None:
+        action = "cancel" if rec.get("cancel") else "blocked" if "blocked" in rec else \
+                 "set_speed" if "set_mph" in rec else "wait"
+        try:
+          _log_decision(TURN_FLAG, action, 1.0, ctx=dict(rec), live=True)
+        except Exception:
+          pass
+      return rec
+    except Exception:
+      self.turn_slow.set_speed_out, self.turn_slow.cancel_out = None, False
+      return None
 
   def update(self, now, v_ego, a_ego, v_cruise, cruise_on, brake, gas, lane_changing, lead_d, plan, route,
              corner=None):
@@ -314,6 +524,8 @@ class CurveRegen:
     if now >= self._next_flag:
       self._next_flag = now + FLAG_REFRESH_S
       self.on = _flag_on(self.base_dir)
+      self.turn_on = _flag_on(self.base_dir, TURN_FLAG)
+      self.cancel_on = _flag_on(self.base_dir, CANCEL_FLAG)
     dt = 0. if self._last_t is None else now - self._last_t
     self._last_t = now
     if not self.on:

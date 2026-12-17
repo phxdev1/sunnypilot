@@ -178,6 +178,24 @@ FLAGS = (
     default_on=True,
     control=True,
   ),
+  FlagSwitch(
+    key="turn_slow",
+    title="turn slow",
+    description="Slows for a learned turn on the route: walks the set speed down toward his corner speed.",
+    filename="turn_slow_off",
+    on_when_present=False,
+    default_on=True,
+    control=True,
+  ),
+  FlagSwitch(
+    key="turn_cancel",
+    title="turn cancel",
+    description="For a learned turn slower than 20 mph: cancels ProPILOT once, just in time, so e-Pedal slows the car.",
+    filename="turn_cancel_off",
+    on_when_present=False,
+    default_on=True,
+    control=True,
+  ),
 )
 
 _BY_KEY = {f.key: f for f in FLAGS}

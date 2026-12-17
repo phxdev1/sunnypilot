@@ -389,3 +389,275 @@ def test_harder_of_curve_and_corner_wins(tmp_path):
 def test_corner_regen_obeys_the_hard_rules(tmp_path):
   rec = frame(make(tmp_path), 0., v=20., plan=None, corner=(15. * MPH, 120.), lead_d=20.)
   assert rec["lever"] == "regen" and rec["blocked"] == "lead"
+
+
+# ---- turn slow: live, learned intersection turns only (Mark, Dec 17) ----
+
+MIN_SET = cr.TURN_MIN_SET_MPH * MPH
+
+
+def drive_turn(ts, v0=40. * MPH, v_cruise=45. * MPH, d0=400., vt=12. * MPH, n=600, dt=0.05, decel=1.0, **kw):
+  """A car closing on a learned turn with ProPILOT following the asked set speed at no more than `decel`.
+  kw: per-frame overrides, a callable (i, v) -> dict. Returns [(rec, set_speed_out, v)]."""
+  v, d, out = v0, d0, []
+  for i in range(n):
+    extra = kw["each"](i, v) if "each" in kw else {}
+    args = dict(now=i * dt, dt=dt, v_ego=v, v_cruise=v_cruise, cruise_on=True, brake=False, gas=False,
+                nxt=(vt, d) if d > 0. else None, min_set=MIN_SET)
+    args.update(extra)
+    rec = ts.update(**args)
+    sv = ts.set_speed_out
+    out.append((rec, sv, v))
+    if sv is not None and sv < v:
+      v = max(sv, v - decel * dt)
+    d -= v * dt
+  return out
+
+
+def test_turn_set_speed_walks_down_and_never_jumps_or_rises():
+  out = drive_turn(cr.TurnSlow())
+  svs = [sv for _, sv, _ in out if sv is not None]
+  assert svs and min(svs) == pytest.approx(MIN_SET)
+  for a, b in zip(svs, svs[1:]):
+    assert b <= a + 1e-9                                   # never rises
+    assert a - b <= cr.SET_DECEL * 0.05 + 1.0 * 0.05 + 1e-6  # at most the ramp or the car's own slowing per frame
+
+
+def test_turn_set_speed_never_far_under_the_car():
+  for _, sv, v in drive_turn(cr.TurnSlow()):
+    if sv is not None:
+      assert sv >= v - cr.SET_GAP - 1e-9 and sv >= MIN_SET - 1e-9
+
+
+def test_turn_set_speed_never_above_the_current_set_speed():
+  assert all(sv <= 30. * MPH + 1e-9 for _, sv, _ in drive_turn(cr.TurnSlow(), v0=28. * MPH, v_cruise=30. * MPH)
+             if sv is not None)
+
+
+def test_no_learned_corner_speed_no_action():
+  ts = cr.TurnSlow()
+  out = drive_turn(ts, vt=None)
+  assert all(rec is None and sv is None for rec, sv, _ in out)
+
+
+def test_turn_slow_needs_cruise_on():
+  out = drive_turn(cr.TurnSlow(), each=lambda i, v: {"cruise_on": False})
+  assert all(sv is None for _, sv, _ in out) and out[0][0]["blocked"] == "cruise_off"
+
+
+@pytest.mark.parametrize("pedal", ["gas", "brake"])
+def test_driver_pedal_ends_the_plan_for_that_turn(pedal):
+  ts = cr.TurnSlow()
+  out = drive_turn(ts, n=150, each=lambda i, v: {pedal: i == 40})
+  assert out[39][1] is not None
+  assert all(sv is None for _, sv, _ in out[40:]) and out[-1][0]["blocked"] == "driver_" + pedal
+  # the next turn: the corner ahead jumps away
+  rec = ts.update(now=100., dt=0.05, v_ego=30. * MPH, v_cruise=45. * MPH, cruise_on=True, brake=False, gas=False,
+                  nxt=(12. * MPH, 300.), min_set=MIN_SET)
+  assert "blocked" not in rec and ts.set_speed_out is not None
+
+
+def test_already_at_corner_speed_nothing():
+  ts = cr.TurnSlow()
+  assert ts.update(now=0., dt=0.05, v_ego=10. * MPH, v_cruise=25. * MPH, cruise_on=True, brake=False, gas=False,
+                   nxt=(12. * MPH, 50.), min_set=MIN_SET) is None and ts.set_speed_out is None
+
+
+def test_set_speed_at_the_minimum_already_blocks():
+  ts = cr.TurnSlow()
+  rec = ts.update(now=0., dt=0.05, v_ego=20. * MPH, v_cruise=MIN_SET, cruise_on=True, brake=False, gas=False,
+                  nxt=(12. * MPH, 50.), min_set=MIN_SET)
+  assert rec["blocked"] == "at_min_set" and ts.set_speed_out is None
+
+
+def test_corner_passed_ends_the_target_at_once_and_the_turn_after_a_while():
+  ts = cr.TurnSlow()
+  drive_turn(ts, n=20)
+  ts.update(now=2., dt=0.05, v_ego=15. * MPH, v_cruise=45. * MPH, cruise_on=True, brake=False, gas=False, nxt=None,
+            min_set=MIN_SET)
+  assert ts.set_speed_out is None and ts.turn is not None
+  ts.update(now=2. + cr.TURN_GONE_S, dt=0.05, v_ego=15. * MPH, v_cruise=45. * MPH, cruise_on=True, brake=False,
+            gas=False, nxt=None, min_set=MIN_SET)
+  assert ts.turn is None
+
+
+def turn_route(nxt):
+  class R(NoRoute):
+    def next_turn(self, *a):
+      return nxt
+  return R()
+
+
+def sm_frame(c, now, v=17., cruise=True, gas=False, brake=False):
+  cs = SimpleNamespace(vEgo=v, aEgo=0., cruiseState=SimpleNamespace(enabled=cruise), brakePressed=brake,
+                       gasPressed=gas)
+  return c.update_turn(now, v_ego=cs.vEgo, v_cruise=20., cruise_on=cruise, brake=brake, gas=gas,
+                       nxt=c.route.next_turn())
+
+
+def test_curve_regen_drives_turn_slow_live_without_the_gate(tmp_path):
+  c = make(tmp_path, live=False, route=turn_route((12. * MPH, 200.)))
+  frame(c, 0., plan=None)                      # flags read
+  sm_frame(c, 0.)
+  assert c.turn_slow.set_speed_out is not None
+
+
+def test_turn_slow_flag_off_does_nothing(tmp_path):
+  (tmp_path / "turn_slow_off").write_text("")
+  c = make(tmp_path, route=turn_route((12. * MPH, 200.)))
+  frame(c, 0., plan=None)
+  assert sm_frame(c, 0.) is None and c.turn_slow.set_speed_out is None
+
+
+def test_turn_slow_failure_is_no_target(tmp_path):
+  c = make(tmp_path, route=turn_route((12. * MPH, 200.)))
+  frame(c, 0., plan=None)
+  sm_frame(c, 0.)
+  c.turn_slow.update = lambda *a, **k: 1 / 0
+  assert sm_frame(c, 0.05) is None and c.turn_slow.set_speed_out is None
+
+
+# ---- turn slow: the cancel (2b) ----
+
+def cancel_step(ts, now, v, d, vt=10. * MPH, cruise=True, lead_d=None, cancel_on=True, gas=False, brake=False,
+                v_cruise=MIN_SET):
+  return ts.update(now=now, dt=0.05, v_ego=v, v_cruise=v_cruise, cruise_on=cruise, brake=brake, gas=gas,
+                   nxt=(vt, d), min_set=MIN_SET, lead_d=lead_d, cancel_on=cancel_on)
+
+
+def approach(ts, v=20. * MPH, d0=120., vt=10. * MPH, n=200, **kw):
+  """Roll toward the corner at a steady v (ProPILOT holding its 20 mph floor). Returns [(d, cancel_out)]."""
+  out, d = [], d0
+  for i in range(n):
+    cancel_step(ts, i * 0.05, v, d, vt=vt, **kw)
+    out.append((d, ts.cancel_out))
+    if ts.cancel_out or d <= 0.:
+      break
+    d -= v * 0.05
+  return out
+
+
+def test_measured_profile_has_no_step():
+  ts = [0.01 * i for i in range(800)]
+  a = [cr.cancel_decel(t) for t in ts]
+  jerk = max(abs(y - x) / 0.01 for x, y in zip(a, a[1:]))
+  assert jerk <= 2.2                       # the measured p95 after a clean cancel
+  assert max(a) == pytest.approx(cr.CANCEL_A2) and a[0] == 0.
+
+
+def test_cancel_at_the_point_the_measured_regen_reaches_the_corner_speed():
+  ts = cr.TurnSlow()
+  out = approach(ts)
+  d_cue = out[-1][0]
+  need = cr.cancel_distance(20. * MPH, 10. * MPH)
+  assert out[-1][1] and need - 20. * MPH * 0.05 <= d_cue <= need      # the first frame inside, never earlier
+  assert not any(c for _, c in out[:-1])
+  # on the measured profile from there, the car is at the corner speed at the corner
+  v, d, t = 20. * MPH, d_cue, 0.
+  while d > 0.:
+    v -= cr.cancel_decel(t) * 0.01
+    d -= v * 0.01
+    t += 0.01
+  assert v == pytest.approx(10. * MPH, abs=0.3)
+
+
+def test_cancel_once_per_turn_held_at_most_hold_s():
+  ts = cr.TurnSlow()
+  out = approach(ts)
+  t0, d = (len(out) - 1) * 0.05, out[-1][0]
+  pressed = []
+  for i in range(1, 30):
+    cancel_step(ts, t0 + 0.05 * i, 20. * MPH, d - i)
+    pressed.append(ts.cancel_out)
+  assert all(pressed[:9]) and not any(pressed[10:])
+  cancel_step(ts, t0 + 20., 20. * MPH, 5.)
+  assert not ts.cancel_out                                       # never a second one in the same turn
+
+
+def test_cancel_stops_pressing_once_cruise_drops():
+  ts = cr.TurnSlow()
+  out = approach(ts)
+  cancel_step(ts, len(out) * 0.05, 20. * MPH, out[-1][0] - 1., cruise=False)
+  assert not ts.cancel_out
+
+
+def test_no_cancel_when_the_set_speed_gets_there():
+  assert not any(c for _, c in approach(cr.TurnSlow(), vt=22. * MPH, v=26. * MPH))
+
+
+def test_no_cancel_above_the_measured_speed_range():
+  out = approach(cr.TurnSlow(), v=(cr.CANCEL_MAX_MPH + 1.) * MPH, d0=150.)
+  assert not any(c for _, c in out)
+
+
+def test_no_cancel_with_a_lead_inside_the_regen_stopping_distance():
+  stop = cr.cancel_distance(20. * MPH, 0.)
+  assert not any(c for _, c in approach(cr.TurnSlow(), lead_d=stop - 1.))
+  assert approach(cr.TurnSlow(), lead_d=stop + 1.)[-1][1]
+
+
+def test_too_late_is_no_cancel():
+  ts = cr.TurnSlow()
+  need = cr.cancel_distance(20. * MPH, 10. * MPH)
+  rec = cancel_step(ts, 0., 20. * MPH, need - cr.CANCEL_LATE_M - 1.)
+  assert not ts.cancel_out and rec["cancel_blocked"] == "late"
+  assert not any(c for _, c in approach(ts, d0=need - cr.CANCEL_LATE_M - 2.))
+
+
+@pytest.mark.parametrize("pedal", ["gas", "brake"])
+def test_driver_pedal_cancels_the_plan_and_any_cancel(pedal):
+  ts = cr.TurnSlow()
+  cancel_step(ts, 0., 20. * MPH, 120., **{pedal: True})
+  assert not any(c for _, c in approach(ts))
+  ts = cr.TurnSlow()
+  out = approach(ts)
+  cancel_step(ts, len(out) * 0.05, 20. * MPH, out[-1][0] - 1., **{pedal: True})
+  assert not ts.cancel_out
+
+
+def test_no_cancel_flag_off_or_cruise_off():
+  assert not any(c for _, c in approach(cr.TurnSlow(), cancel_on=False))
+  assert not any(c for _, c in approach(cr.TurnSlow(), cruise=False))
+
+
+def test_cancel_request_reaches_controlsd_fresh_only(tmp_path):
+  from openpilot.sunnypilot.canopy import cruise_cancel as cc
+  p = str(tmp_path / "cruise_cancel")
+  assert cc.wanted(p) is False                                   # missing
+  cc.request(3, p, clock=lambda: 100.)
+  assert cc.wanted(p, now=100.1) is True
+  assert cc.wanted(p, now=100. + cc.STALE_S + 0.01) is False      # stale: plannerd stopped asking
+  (tmp_path / "cruise_cancel").write_text('{"t": ')
+  assert cc.wanted(p, now=100.) is False                          # unparsable
+  (tmp_path / "cruise_cancel").write_text('{"t": "nan", "turn": 1}')
+  assert cc.wanted(p, now=100.) is False
+
+
+def test_curve_regen_writes_the_request_only_when_cancelling(tmp_path):
+  c = CurveRegen(gates=StubGates(False), base_dir=str(tmp_path), route=turn_route(None),
+                 cancel_path=str(tmp_path / "cc"))
+  frame(c, 0., plan=None)
+  need = cr.cancel_distance(20. * MPH, 10. * MPH)
+  d, sent = need + 10., None
+  for i in range(100):
+    c.route = turn_route((10. * MPH, d))
+    c.update_turn(i * 0.05, v_ego=20. * MPH, v_cruise=MIN_SET, cruise_on=True, brake=False, gas=False,
+                  nxt=c.route.next_turn(), lead_d=None)
+    if (tmp_path / "cc").exists():
+      sent = d
+      break
+    d -= 20. * MPH * 0.05
+  assert sent is not None and sent <= need
+
+
+def test_turn_cancel_flag_off_never_writes(tmp_path):
+  (tmp_path / "turn_cancel_off").write_text("")
+  c = CurveRegen(gates=StubGates(False), base_dir=str(tmp_path), route=turn_route(None),
+                 cancel_path=str(tmp_path / "cc"))
+  frame(c, 0., plan=None)
+  d = 120.
+  for i in range(100):
+    c.update_turn(i * 0.05, v_ego=20. * MPH, v_cruise=MIN_SET, cruise_on=True, brake=False, gas=False,
+                  nxt=(10. * MPH, d), lead_d=None)
+    d -= 20. * MPH * 0.05
+  assert not (tmp_path / "cc").exists()

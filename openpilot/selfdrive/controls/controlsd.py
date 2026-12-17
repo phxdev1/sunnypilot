@@ -29,6 +29,11 @@ try:
 except Exception:
   TurnRelease = None
 
+try:
+  from openpilot.sunnypilot.canopy import cruise_cancel
+except Exception:
+  cruise_cancel = None
+
 State = log.SelfdriveState.OpenpilotState
 LaneChangeState = log.LaneChangeState
 LaneChangeDirection = log.LaneChangeDirection
@@ -192,6 +197,13 @@ class Controls(ControlsExt):
 
     CC.cruiseControl.override = CC.enabled and not CC.longActive and (self.CP.openpilotLongitudinalControl or not self.CP_SP.pcmCruiseSpeed)
     CC.cruiseControl.cancel = CS.cruiseState.enabled and (not CC.enabled or not self.CP.pcmCruise)
+    # Canopy turn cancel: plannerd's TurnSlow asks for ProPILOT's CANCEL just before a slow learned turn, so
+    # e-Pedal slows the car (canopy/curve_regen.py); only while its request is fresh
+    if CS.cruiseState.enabled and not CC.cruiseControl.cancel and cruise_cancel is not None:
+      try:
+        CC.cruiseControl.cancel = cruise_cancel.wanted()
+      except Exception:
+        pass
     CC.cruiseControl.resume = CC.enabled and CS.cruiseState.standstill and not self.sm['longitudinalPlan'].shouldStop
 
     hudControl = CC.hudControl
