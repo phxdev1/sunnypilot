@@ -478,3 +478,181 @@ def test_write_read_round_trip_writes_both_names(tmp_path):
 
 def test_write_never_raises_on_bad_path(tmp_path):
   write_level(3, str(tmp_path), str(tmp_path))  # directories
+
+
+# ---- the slow path (Mark, Dec 17): every slow turn's entry, known size or not ----
+
+def slow_cs(cmd_side=1, angle=10.0, left=False, right=False, **kw):
+  cs = CS(angle=angle * cmd_side, **kw)
+  cs.leftBlinker, cs.rightBlinker = left, right
+  return cs
+
+
+def test_slow_turn_with_no_turn_phase_boosts_while_the_wheel_lags(tmp_path):
+  b, clock, target = make(tmp_path)
+  assert frames(b, clock, slow_cs(angle=10.0), cmd=30.0) == 1.5 and target.LKAS_MAX_TORQUE == 1.5
+  on = [e for e in events(tmp_path) if e["event"] == "boost_on"]
+  assert len(on) == 1 and on[0]["path"] == "slow" and on[0]["side"] == 1
+
+
+@pytest.mark.parametrize("side", [1, -1])
+def test_slow_turn_either_side(tmp_path, side):
+  b, clock, _ = make(tmp_path)
+  assert frames(b, clock, slow_cs(cmd_side=side, angle=10.0), cmd=30.0 * side) == 1.5
+
+
+def test_slow_turn_stays_on_until_the_wheel_is_close_then_stock(tmp_path):
+  b, clock, _ = make(tmp_path)
+  assert frames(b, clock, slow_cs(angle=10.0), cmd=30.0) == 1.5
+  assert frames(b, clock, slow_cs(angle=28.0), cmd=30.0, n=1) == 1.5            # within LEAD_DEG, over LEAD_OFF_DEG
+  assert frames(b, clock, slow_cs(angle=29.5), cmd=30.0, n=1) == 1.0 and b.why == "caught_up"
+  assert frames(b, clock, slow_cs(angle=28.0), cmd=30.0, n=5) == 1.0            # back on only past LEAD_DEG
+  assert frames(b, clock, slow_cs(angle=26.0), cmd=30.0, n=1) == 1.5
+
+
+def test_wheel_ahead_of_the_command_is_stock(tmp_path):
+  b, clock, _ = make(tmp_path)
+  assert frames(b, clock, slow_cs(angle=40.0), cmd=30.0) == 1.0 and b.why == "caught_up"
+
+
+def test_small_command_needs_a_blinker_or_desire_toward_it(tmp_path):
+  b, clock, _ = make(tmp_path)
+  assert frames(b, clock, slow_cs(angle=0.0), cmd=10.0) == 1.0 and b.why == "phase"            # a straight wiggle
+  assert frames(b, clock, slow_cs(angle=0.0, right=True), cmd=10.0) == 1.0                    # blinker the other way
+  assert frames(b, clock, slow_cs(angle=0.0, left=True), cmd=10.0) == 1.5
+  assert frames(b, clock, slow_cs(angle=0.0), cmd=4.0, n=150) == 1.0                          # under HINT_CMD_DEG
+
+
+def test_small_command_with_a_default_turn_desire_toward_it(tmp_path):
+  """A blinker turn with no known size: turn_phase entry, source default. The known path says no, the slow path yes."""
+  b, clock, _ = make(tmp_path)
+  refresh = lambda: phase(tmp_path, clock, source="default", side=1)  # noqa: E731
+  assert frames(b, clock, slow_cs(angle=0.0), cmd=8.0, refresh=refresh) == 1.5
+  refresh = lambda: phase(tmp_path, clock, source="default", side=-1, ep=2)  # noqa: E731
+  assert frames(b, clock, slow_cs(angle=0.0), cmd=8.0, n=150, refresh=refresh) == 1.0
+
+
+def test_a_known_turn_still_boosts_by_the_known_path(tmp_path):
+  b, clock, _, refresh = boosted(tmp_path)
+  frames(b, clock, slow_cs(angle=10.0), cmd=30.0, refresh=refresh)
+  assert b.path == "known"
+
+
+@pytest.mark.parametrize("ph", ["unwinding", "done", "return"])
+def test_no_slow_entry_while_any_turn_comes_back(tmp_path, ph):
+  b, clock, _ = make(tmp_path)
+  refresh = lambda: phase(tmp_path, clock, phase=ph, side=-1, source="default")  # noqa: E731
+  assert frames(b, clock, slow_cs(angle=10.0), cmd=30.0, refresh=refresh) == 1.0
+
+
+def test_wheel_still_round_the_other_way_is_no_entry(tmp_path):
+  b, clock, _ = make(tmp_path)
+  assert frames(b, clock, slow_cs(angle=-40.0), cmd=30.0) == 1.0
+
+
+def test_no_entry_once_the_command_comes_back_from_its_peak(tmp_path):
+  b, clock, _ = make(tmp_path)
+  assert frames(b, clock, slow_cs(angle=30.0), cmd=60.0) == 1.5
+  assert frames(b, clock, slow_cs(angle=30.0), cmd=50.0, n=30) == 1.0            # more than PEAK_DROP_FRAC back
+  assert frames(b, clock, slow_cs(angle=30.0), cmd=60.0, n=20) == 1.5            # winding in again
+
+
+def test_no_entry_while_the_command_is_falling(tmp_path):
+  """Within PEAK_DROP_FRAC of a 200 deg peak, but falling: the way out."""
+  b, clock, _ = make(tmp_path)
+  assert frames(b, clock, slow_cs(angle=150.0), cmd=200.0) == 1.5
+  out = [frames(b, clock, slow_cs(angle=150.0), cmd=200.0 - 0.5 * i, n=1) for i in range(1, 30)]
+  assert out[-1] == 1.0 and all(nm == 1.0 for nm in out[8:])
+
+
+def test_a_new_slow_turn_after_the_command_settles(tmp_path):
+  b, clock, _ = make(tmp_path)
+  frames(b, clock, slow_cs(angle=30.0), cmd=60.0)
+  frames(b, clock, slow_cs(angle=30.0), cmd=50.0, n=2)
+  frames(b, clock, slow_cs(angle=0.0), cmd=0.0, n=int(bm.END_S / 0.01) + 5)
+  assert frames(b, clock, slow_cs(angle=10.0), cmd=30.0) == 1.5
+
+
+def test_driver_push_ends_the_slow_turn(tmp_path):
+  b, clock, _ = make(tmp_path)
+  assert frames(b, clock, slow_cs(angle=10.0), cmd=30.0) == 1.5
+  assert frames(b, clock, slow_cs(angle=10.0, pressed=True), cmd=30.0, n=1) == 1.0     # at once
+  frames(b, clock, slow_cs(angle=10.0, pressed=True), cmd=30.0, n=15)
+  assert frames(b, clock, slow_cs(angle=10.0), cmd=40.0, n=50) == 1.0 and b.why == "push"
+  frames(b, clock, slow_cs(angle=0.0), cmd=0.0, n=int(bm.END_S / 0.01) + 5)
+  assert frames(b, clock, slow_cs(angle=10.0), cmd=30.0) == 1.5                        # the next turn earns it
+
+
+def test_torque_against_the_slow_turn_is_a_push(tmp_path):
+  b, clock, _ = make(tmp_path)
+  assert frames(b, clock, slow_cs(angle=10.0, torque=-1.5), cmd=30.0) == 1.0 and b.why == "push"
+
+
+def test_a_push_in_the_known_turn_holds_on_the_slow_path(tmp_path):
+  """Pushed in a map turn's entry, then the record says exit: the slow path must not boost the same turn."""
+  b, clock, _ = make(tmp_path)
+  refresh = lambda: phase(tmp_path, clock)  # noqa: E731
+  assert frames(b, clock, slow_cs(angle=10.0), cmd=30.0, refresh=refresh) == 1.5
+  frames(b, clock, slow_cs(angle=10.0, pressed=True), cmd=30.0, n=15, refresh=refresh)
+  refresh = lambda: phase(tmp_path, clock, phase="exit", desire=False)  # noqa: E731
+  assert frames(b, clock, slow_cs(angle=10.0), cmd=40.0, n=50, refresh=refresh) == 1.0 and b.why == "push"
+
+
+def test_a_push_in_the_slow_turn_holds_on_the_known_return(tmp_path):
+  b, clock, _ = make(tmp_path)
+  refresh = lambda: phase(tmp_path, clock, phase="exit", desire=False)  # noqa: E731
+  frames(b, clock, slow_cs(angle=10.0, pressed=True), cmd=30.0, n=15, refresh=refresh)
+  refresh = lambda: phase(tmp_path, clock, phase="return")  # noqa: E731
+  assert frames(b, clock, slow_cs(angle=60.0), cmd=20.0, n=20, refresh=refresh) == 1.0 and b.why == "push"
+
+
+@pytest.mark.parametrize("mph,a,why", [(MAX_MPH, 0.0, "speed"), (MAX_MPH - 0.3, 1.5, "speed"), (0.0, 0.0, "stopped")])
+def test_slow_turn_keeps_the_speed_rules(tmp_path, mph, a, why):
+  b, clock, _ = make(tmp_path)
+  assert frames(b, clock, slow_cs(angle=10.0, mph=mph, a=a), cmd=30.0) == 1.0 and b.why == why
+
+
+def test_slow_turn_keeps_lat_fault_level_and_latch(tmp_path):
+  b, clock, _ = make(tmp_path)
+  assert frames(b, clock, slow_cs(angle=10.0), cmd=30.0, lat=False) == 1.0 and b.why == "lat"
+  assert frames(b, clock, slow_cs(angle=10.0, fault=True), cmd=30.0, n=1) == 1.0 and b.why == "fault"
+  b, clock, _ = make(tmp_path, "1")
+  assert frames(b, clock, slow_cs(angle=10.0), cmd=30.0) == 1.0 and b.why == "level"
+  b, clock, _ = make(tmp_path)
+  b.latched = True
+  assert frames(b, clock, slow_cs(angle=10.0), cmd=30.0) == 1.0 and b.why == "latch"
+
+
+@pytest.mark.parametrize("cmd,angle,torque", [(None, 10.0, 0.0), (float("nan"), 10.0, 0.0), (30.0, float("nan"), 0.0),
+                                              (30.0, 10.0, float("nan")), (float("inf"), 10.0, 0.0)])
+def test_slow_turn_unknown_input_is_stock(tmp_path, cmd, angle, torque):
+  b, clock, _ = make(tmp_path)
+  cs = slow_cs(angle=1.0, torque=torque)
+  cs.steeringAngleDeg = angle
+  assert frames(b, clock, cs, cmd=cmd) == 1.0
+
+
+def test_slow_turn_grant_expires_when_update_stops(tmp_path):
+  b, clock, target = make(tmp_path)
+  frames(b, clock, slow_cs(angle=10.0), cmd=30.0)
+  expire_grant(b, clock.t + bm.GRANT_S + 0.001)
+  assert target.LKAS_MAX_TORQUE == 1.0
+
+
+def test_slow_turn_faults_still_latch(tmp_path):
+  """Two counted faults under slow-path Boost latch it off for the drive, like the known path."""
+  b, clock, target = make(tmp_path)
+  for _ in range(bm.FAULT_COUNT):
+    assert frames(b, clock, slow_cs(angle=10.0), cmd=30.0) == 1.5
+    frames(b, clock, slow_cs(angle=10.0, fault=True), cmd=30.0, n=2)
+    frames(b, clock, slow_cs(angle=10.0), cmd=30.0, n=1)
+  assert b.latched and frames(b, clock, slow_cs(angle=10.0), cmd=30.0) == 1.0 and b.why == "latch"
+
+
+def test_a_push_before_a_known_turn_began_does_not_block_it(tmp_path):
+  """Replay 6e: a push held early in a long slow turn must not end Boost for a map turn that starts later in it."""
+  b, clock, _ = make(tmp_path)
+  frames(b, clock, slow_cs(angle=10.0, pressed=True), cmd=30.0, n=15)
+  assert frames(b, clock, slow_cs(angle=10.0), cmd=30.0, n=20) == 1.0 and b.why == "push"
+  assert frames(b, clock, slow_cs(angle=10.0), cmd=30.0, refresh=lambda: phase(tmp_path, clock, ep=7)) == 1.5
+  assert b.path == "known"

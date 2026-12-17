@@ -30,6 +30,18 @@ when all of these are positively true:
     over the panda's 0.12 s sample window, plus LOOKAHEAD_S of acceleration. The Leaf's carstate
     leaves wheelSpeeds at 0 and puts that mean in vEgoRaw (route 59: wheelSpeeds 0 in every
     frame), so vEgoRaw it is, or vEgo if that is higher
+Every slow turn (Mark, Dec 17: "fix turns"): ~80% of turn misses were the wheel not reaching the command on the
+way in, and with a known size required, routes 76/77 at level 5 logged 12 boost_on in ~20 turns. So a turn's entry
+also earns Boost without a known size (the slow path), on the same rules as above (level, latch, lateral, fault,
+push, rolling, panda speed), while the wheel is behind the command, toward the turn, by more than LEAD_DEG
+(LEAD_OFF_DEG once on) and a turn is under way: the command at least TURN_CMD_DEG off centre, or at least
+HINT_CMD_DEG with the blinker on that side or a turn_phase turn (blinker, route or habit desire) toward it. Routes
+64-74 under 18 mph: |command| >= 15 deg was 85% of turn frames and 2.7% of the rest. A slow turn lasts until the
+command has been under END_DEG for END_S, or a turn begins the other way; a push held over PUSH_S ends Boost for
+the rest of it, on both paths. It is an entry while the command is within PEAK_DROP_DEG (or PEAK_DROP_FRAC) of the
+turn's largest so far and has not fallen FALL_DEG within FALL_S; never while turn_phase says a turn is unwinding, done or returning, or while the wheel is
+still more than RETURN_MIN_DEG round the other way. The return stays on the known path only. Without the command,
+the wheel angle or the driver torque there is no slow path.
 Anything missing, stale, unparsable or raising is stock. A grant lasts GRANT_S: card.py calls
 expire_grant() right before every CI.apply, so the controller sees stock once update() stops
 renewing it, whatever the reason.
@@ -80,6 +92,16 @@ FAULT_LONG_S = 0.3     # a counted fault longer than this latches
 FAULT_COUNT = 2        # this many counted onsets
 FAULT_WINDOW_S = 60.0  # within this long latch
 FAULT_LOG_S = 10.0     # fault_ignored is logged at most this often
+TURN_CMD_DEG = 15.0    # the slow path: a command this far off centre is a turn
+HINT_CMD_DEG = 5.0     # or this far with the blinker or a turn desire toward it
+LEAD_DEG = 3.0         # the command further round than the wheel by more than this: the wheel is lagging
+LEAD_OFF_DEG = 1.0     # once on, until the wheel is within this of the command
+END_DEG = 5.0          # a slow turn ends once the command has been under this
+END_S = 1.0            # for this long
+PEAK_DROP_DEG = 5.0    # the slow path's entry: the command within this of the turn's largest so far
+PEAK_DROP_FRAC = 0.1   # or this share of it, whichever is more (a 200 deg command wobbles more than 5)
+FALL_DEG = 3.0         # and not falling: down more than this
+FALL_S = 0.2           # over this long is the command coming back
 DT = 0.01
 
 
@@ -191,6 +213,17 @@ class Boost:
     self.ret_ep = None            # the turn whose return Boost is in, since ret_start
     self.ret_start = None
     self.ret_over = None          # the turn whose return is done or timed out
+    self.path_on = None           # the path Boost is on by
+    self.slow_side = 0            # the slow path's turn under way: +1 left, -1 right, 0 none
+    self.slow_ep = 0
+    self.slow_quiet = None        # since when the command has been under END_DEG
+    self.slow_peak = 0.0          # the slow turn's largest |command| so far
+    self.slow_recent = collections.deque(maxlen=max(1, int(round(FALL_S / DT))))   # |command| over FALL_S
+    self.slow_done = None         # the slow turn a push has ended Boost for
+    self.slow_push_since = None
+    self.slow_push_at = None
+    self.slow_lead = math.nan     # this frame: how far the command leads the wheel into the slow turn
+    self.path = None              # "known" or "slow": which path granted this frame
     self.fault_prev = False
     self.fault_since = None       # onset of the counted fault under way
     self.fault_onsets = collections.deque()
@@ -248,6 +281,7 @@ class Boost:
 
   def _judge(self, CS, lat_active: bool, now: float, cmd) -> tuple[str | None, dict | None]:
     """(None, phase record) when Boost is earned this frame, else (the first reason it is not, record or None)."""
+    self.path = None
     if not (self.read_at is not None and 0.0 <= now - self.read_at <= READ_S):
       return "stale", None
     if self.level <= LEVEL_MIN:
@@ -260,8 +294,9 @@ class Boost:
       return "fault", None
 
     rec, why = turn_phase.read(self.phase_path, now)
+    self._slow_turn(CS, now, cmd, rec)
     if rec is None:
-      return ("stale" if why == "stale" else "phase"), None
+      return self._slow(CS, now, None, "stale" if why == "stale" else "phase")
     key = (rec["ep"], rec["phase"])
     if key != self.phase_key:
       self.phase_key = key
@@ -269,10 +304,10 @@ class Boost:
                  "target": rec["target"], "source": rec["source"], "heading": rec["heading"], "level": self.level})
     side = rec["side"]
     if side == 0 or rec["phase"] == "none":
-      return "phase", rec
+      return self._slow(CS, now, rec, "phase")
     if side not in (-1, 1) or rec["source"] not in turn_phase.KNOWN_SOURCES or \
        not (math.isfinite(rec["target"]) and rec["target"] > 0.0):
-      return "target", rec
+      return self._slow(CS, now, rec, "target")
     # the driver on the wheel, anywhere in the turn: steeringPressed, or driver torque against the turn (left
     # positive). Held longer than PUSH_S, Boost is over for the rest of the turn, the return included.
     tq = float(CS.steeringTorque)
@@ -289,12 +324,12 @@ class Boost:
 
     ret = rec["phase"] == "return"
     if not (ret or (rec["phase"] == "entry" and rec["desire"] is True)):
-      return "phase", rec
+      return self._slow(CS, now, rec, "phase")
     if self.done_ep == rec["ep"]:
       return "push", rec
     if ret:
       if self.ret_over == rec["ep"]:
-        return "return_over", rec
+        return self._slow(CS, now, rec, "return_over")
       if self.ret_ep != rec["ep"]:
         self.ret_ep, self.ret_start = rec["ep"], now
         self._log({"event": "return_start", "ep": rec["ep"], "why": rec.get("why"),
@@ -307,28 +342,110 @@ class Boost:
     if pushing:
       return "push", rec
 
+    why = self._speed(CS)
+    if why is not None:
+      return why, rec
+
+    if ret:
+      angle = float(getattr(CS, "steeringAngleDeg", math.nan))
+      cmd_ = math.nan if cmd is None else float(cmd)
+      if not (math.isfinite(angle) and math.isfinite(cmd_)):
+        return "angle", rec
+      if abs(angle) <= RETURN_MIN_DEG:
+        self.ret_over = rec["ep"]
+        self._log({"event": "return_done", "ep": rec["ep"], "angle": round(angle, 1), "cmd": round(cmd_, 1),
+                   "s": round(now - self.ret_start, 2)})
+        return "return_done", rec
+      if (angle - cmd_) * side <= RETURN_LAG_DEG:
+        return self._slow(CS, now, rec, "caught_up")
+    self.path = "known"
+    return None, rec
+
+  def _speed(self, CS) -> str | None:
+    """None when the panda's own speed is under the cap and the car is rolling, else why not."""
     # the panda's speed: the highest mean rear wheel speed over its window, plus a little acceleration
     v_panda = max(self.wheel) if len(self.wheel) == self.wheel.maxlen else float("nan")
     a = float(CS.aEgo)
     if not (math.isfinite(v_panda) and math.isfinite(a)):
-      return "stale", rec
+      return "stale"
     if v_panda + max(0.0, a) * LOOKAHEAD_S >= MAX_MPH * MPH_TO_MS:
-      return "speed", rec
+      return "speed"
     if self.wheel[-1] < MIN_MS:
-      return "stopped", rec
+      return "stopped"
+    return None
 
-    if ret:
-      angle = float(getattr(CS, "steeringAngleDeg", math.nan))
+  def _slow_turn(self, CS, now: float, cmd, rec: dict | None) -> None:
+    """Every frame: the slow path's turn under way (self.slow_lead: how far the command leads the wheel toward it,
+    nan when there is none this frame), its episode, and the driver's pushes in it. A push that ended Boost on one
+    path ends it on the other for the same turn."""
+    self.slow_lead = math.nan
+    try:
       cmd = math.nan if cmd is None else float(cmd)
-      if not (math.isfinite(angle) and math.isfinite(cmd)):
-        return "angle", rec
-      if abs(angle) <= RETURN_MIN_DEG:
-        self.ret_over = rec["ep"]
-        self._log({"event": "return_done", "ep": rec["ep"], "angle": round(angle, 1), "cmd": round(cmd, 1),
-                   "s": round(now - self.ret_start, 2)})
-        return "return_done", rec
-      if (angle - cmd) * side <= RETURN_LAG_DEG:
-        return "caught_up", rec
+      angle = float(CS.steeringAngleDeg)
+      tq = float(CS.steeringTorque)
+      pressed = bool(CS.steeringPressed)
+    except Exception:
+      return
+    if not (math.isfinite(cmd) and math.isfinite(angle) and math.isfinite(tq)):
+      return
+    side = 1 if cmd > 0.0 else -1
+    mag = abs(cmd)
+    blinker = getattr(CS, "leftBlinker" if side > 0 else "rightBlinker", False) is True
+    desire = rec is not None and rec["side"] == side and rec["phase"] in ("entry", "exit")
+    turn = mag >= TURN_CMD_DEG or (mag >= HINT_CMD_DEG and (blinker or desire))
+    if turn and side != self.slow_side:
+      self.slow_side, self.slow_ep, self.slow_quiet = side, self.slow_ep + 1, None
+      self.slow_push_since = self.slow_push_at = None
+      self.slow_peak = 0.0
+      self.slow_recent.clear()
+    if self.slow_side == 0:
+      return
+    if mag < END_DEG:
+      self.slow_quiet = now if self.slow_quiet is None else self.slow_quiet
+      if now - self.slow_quiet >= END_S:
+        self.slow_side, self.slow_quiet = 0, None
+        return
+    else:
+      self.slow_quiet = None
+    # the same turn on both paths: a turn_phase turn toward this side, still on its way in
+    same = rec is not None and rec["side"] == self.slow_side and rec["phase"] in ("entry", "exit")
+    if pressed or tq * self.slow_side < -PUSH_NM:
+      self.slow_push_since = now if self.slow_push_since is None else self.slow_push_since
+      self.slow_push_at = now
+      if now - self.slow_push_since > PUSH_S:
+        self.slow_done = self.slow_ep
+        if same:
+          self.done_ep = rec["ep"]
+    else:
+      self.slow_push_since = None
+    if same and self.done_ep == rec["ep"]:
+      self.slow_done = self.slow_ep
+    if side != self.slow_side:
+      return
+    self.slow_peak = max(self.slow_peak, mag)
+    self.slow_recent.append(mag)
+    # winding in: the command near the largest it has been this turn and not falling. Coming out (the command
+    # falling back, turn_phase says so, or the wheel still round the other way) is no entry.
+    winding_in = mag >= self.slow_peak - max(PEAK_DROP_DEG, PEAK_DROP_FRAC * self.slow_peak) and \
+                 mag >= max(self.slow_recent) - FALL_DEG
+    out = (rec is not None and rec["phase"] in ("unwinding", "done", "return")) or angle * side < -RETURN_MIN_DEG
+    if turn and winding_in and not out:
+      self.slow_lead = (cmd - angle) * side
+
+  def _slow(self, CS, now: float, rec: dict | None, why: str) -> tuple[str | None, dict | None]:
+    """The slow path, where the known path has no turn to boost: (None, rec) when granted, else the known path's
+    reason unless a slow turn is under way, then the slow path's own."""
+    if not math.isfinite(self.slow_lead):
+      return why, rec
+    if self.slow_done == self.slow_ep or \
+       (self.slow_push_at is not None and 0.0 <= now - self.slow_push_at <= PUSH_S):
+      return "push", rec
+    speed = self._speed(CS)
+    if speed is not None:
+      return speed, rec
+    if self.slow_lead <= (LEAD_OFF_DEG if self.on and self.path_on == "slow" else LEAD_DEG):
+      return "caught_up", rec
+    self.path = "slow"
     return None, rec
 
   def _latch(self, why: str, CS) -> None:
@@ -402,10 +519,17 @@ class Boost:
     if boosted != self.on:
       ctx = {"ep": rec["ep"], "heading": rec["heading"], "target": rec["target"], "source": rec["source"]} if rec else {}
       if boosted:
-        self._log({"event": "boost_on", "level": self.level, "nm": nm, "mph": round(float(CS.vEgo) / MPH_TO_MS, 1), **ctx})
+        if self.path == "slow":
+          ctx.update(slow_ep=self.slow_ep, side=self.slow_side, angle=_round(CS, "steeringAngleDeg"))
+        self._log({"event": "boost_on", "level": self.level, "nm": nm, "mph": round(float(CS.vEgo) / MPH_TO_MS, 1),
+                   "path": self.path, **ctx})
       else:
         self._log({"event": "boost_off", "why": why, "mph": round(float(CS.vEgo) / MPH_TO_MS, 1), **ctx})
       self.on = boosted
+    if boosted and self.path_on != self.path:
+      if self.path_on is not None:
+        self._log({"event": "boost_path", "path": self.path})
+    self.path_on = self.path if boosted else None
     self.why = why
     self.grant_until = now + GRANT_S if boosted else 0.0
     if self.target is not None:

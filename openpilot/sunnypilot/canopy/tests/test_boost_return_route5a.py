@@ -63,6 +63,12 @@ def lag(f, side):
   return (f["ang"] - f["cmd"]) * side
 
 
+def winding_in(out, name):
+  """Boosted frames before the unwind: only the slow path's entry, the command well ahead of the wheel."""
+  side = SERIES[name]["side"]
+  return [f for f, nm in out[:unwind_start(rows(name))] if nm > 1.0], side
+
+
 def events(tmp_path):
   return [json.loads(x) for x in (tmp_path / "boost.jsonl").read_text().splitlines()]
 
@@ -77,9 +83,12 @@ def test_the_wheel_lags_the_command_on_the_way_out(name):
 def test_return_boosts_only_while_lagging_off_centre_within_four_s(tmp_path, name):
   out, b = replay(tmp_path, name)
   side = SERIES[name]["side"]
-  on = [f for f, nm in out if nm > 1.0]
+  start = unwind_start(rows(name))
+  pre, _ = winding_in(out, name)
+  assert all(-lag(f, side) > bm.LEAD_DEG for f in pre)
+  on = [f for f, nm in out[start:] if nm > 1.0]
   assert on, "a lagging wheel on the way out earns Boost"
-  t0 = out[unwind_start(rows(name))][0]["t"]
+  t0 = out[start][0]["t"]
   for f in on:
     assert lag(f, side) > bm.RETURN_LAG_DEG and abs(f["ang"]) > bm.RETURN_MIN_DEG and f["t"] - t0 <= bm.RETURN_S
     assert f["lat"] and f["v"] >= bm.MIN_MS
@@ -94,7 +103,8 @@ def test_return_boosts_only_while_lagging_off_centre_within_four_s(tmp_path, nam
 @pytest.mark.parametrize("name", [n for n in UNWINDS if n != "unwind_right_365"])
 def test_once_back_near_centre_the_return_is_over(tmp_path, name):
   out, _ = replay(tmp_path, name)
-  done = [i for i, (f, _) in enumerate(out) if abs(f["ang"]) <= bm.RETURN_MIN_DEG and f["lat"]]
+  start = unwind_start(rows(name))
+  done = [i for i, (f, _) in enumerate(out) if i >= start and abs(f["ang"]) <= bm.RETURN_MIN_DEG and f["lat"]]
   assert done and all(nm == 1.0 for _, nm in out[done[0]:])
   ev = [e for e in events(tmp_path) if e["event"].startswith("return_")]
   assert [e["event"] for e in ev] == ["return_start", "return_done"] and abs(ev[1]["angle"]) <= bm.RETURN_MIN_DEG
@@ -122,10 +132,22 @@ def test_driver_press_cuts_the_return(tmp_path, name):
 
 
 def test_the_entry_rules_still_hold_on_the_way_out(tmp_path):
-  """An entry record with the desire on is not the return: the lag rule does not apply, and route 5a's unwinds are
-  not a reason to stop boosting an entry either."""
-  out, _ = replay(tmp_path, "unwind_left_386", phase="exit")
-  assert all(nm == 1.0 for _, nm in out)
+  """An exit record with the desire off is no known entry and not the return: the known path boosts nothing, and the
+  slow path only while the command leads the wheel and is not falling, never once it is past its peak and back."""
+  name = "unwind_left_386"
+  out, _ = replay(tmp_path, name, phase="exit")
+  side = SERIES[name]["side"]
+  rs = rows(name)
+  mags = [abs(f["cmd"]) for f in rs]
+  win = int(round(bm.FALL_S / 0.01))
+  on = [i for i, (_, nm) in enumerate(out) if nm > 1.0]
+  assert on
+  for i in on:
+    assert -lag(rs[i], side) > bm.LEAD_OFF_DEG
+    assert mags[i] >= max(mags[max(0, i - win + 1):i + 1]) - bm.FALL_DEG
+  peak = max(range(len(mags)), key=mags.__getitem__)
+  back = next(i for i in range(peak, len(mags)) if mags[i] < mags[peak] * (1 - bm.PEAK_DROP_FRAC) - bm.PEAK_DROP_DEG)
+  assert all(nm == 1.0 for _, nm in out[back:])
 
 
 def test_startup_fault_at_crawl_with_lateral_off_does_not_latch(tmp_path):
