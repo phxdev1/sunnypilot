@@ -23,7 +23,17 @@ when all of these are positively true:
         the command in 51% of frames, p90 89 deg. Once the wheel is within RETURN_MIN_DEG of
         centre the return is over for that turn
   - the driver has not pushed on the wheel in the last PUSH_S; a push held longer than PUSH_S,
-    in any phase, ends Boost for the rest of that turn
+    in any phase, ends Boost for the rest of that turn. A push is driver torque against the turn over PUSH_NM;
+    torque with the turn (a hand helping) and steeringPressed alone never are. Routes 64-77 (Mark, Dec 17: "only a
+    real push cancels"): steeringPressed had ended Boost for the turn in 62% of lagging entry frames, mostly on a
+    hand helping the wheel round. Slow turns, wheel following, no override sign: torque against the turn held
+    0.15 s p50 -0.71, p95 0.88, p99 1.12 Nm; with an override sign (lateral dropping, the opposite blinker, the
+    wheel coming back while the command holds) the run's peak p50 0.94, p95 2.16 Nm. They overlap, so PUSH_NM sits
+    just over the resting p99
+  - steeringPressed is off this frame. A hand on the wheel pauses Boost (stock, so the Nissan controller's own
+    press scaling starts from stock) and Boost comes back once it eases; only a push ends it for the turn. Every
+    steerFaultTemporary on routes 64-77 began with the driver at about 4 Nm, pressed, mostly with the turn; boosting
+    through the press there latched Boost off 11 times in the replay
   - the car is rolling (MIN_MS): no extra torque against a tyre that is not turning (a red light
     with the blinker on is a turn's entry too)
   - the speed is under MAX_MPH by the panda's own measure: the highest mean rear wheel speed
@@ -81,8 +91,8 @@ MPH_TO_MS = 0.44704
 PANDA_WINDOW_S = 0.12  # the panda judges the highest of its last 6 rear wheel samples at 50 Hz
 LOOKAHEAD_S = 0.3      # and we may be this far ahead of it by the time it sees the boosted message
 GRANT_S = 0.1
-PUSH_S = 0.1
-PUSH_NM = 1.0          # driver torque against the turn this hard counts as a push (the Leaf's STEER_THRESHOLD)
+PUSH_S = 0.15          # a push held this long ends Boost for the turn
+PUSH_NM = 1.25         # driver torque against the turn over this is a push (resting hand held 0.15 s: p99 1.12)
 READ_S = 0.2           # level and latch files are re-read this often
 RETURN_S = 4.0         # the return phase grants for at most this long per turn
 RETURN_LAG_DEG = 3.0   # the wheel further round than the command by more than this: still lagging
@@ -169,6 +179,11 @@ def _nissan_params():
     return CarControllerParams
   except Exception:
     return None
+
+
+def pushes(torque: float, side: int) -> bool:
+  """The driver pushing against a turn toward side (+1 left, -1 right): torque against it over PUSH_NM."""
+  return torque * side < -PUSH_NM
 
 
 def expire_grant(boost, now: float | None = None) -> None:
@@ -308,12 +323,12 @@ class Boost:
     if side not in (-1, 1) or rec["source"] not in turn_phase.KNOWN_SOURCES or \
        not (math.isfinite(rec["target"]) and rec["target"] > 0.0):
       return self._slow(CS, now, rec, "target")
-    # the driver on the wheel, anywhere in the turn: steeringPressed, or driver torque against the turn (left
-    # positive). Held longer than PUSH_S, Boost is over for the rest of the turn, the return included.
+    # the driver pushing, anywhere in the turn: torque against the turn (left positive) over PUSH_NM. Held longer
+    # than PUSH_S, Boost is over for the rest of the turn, the return included. Torque with the turn never is.
     tq = float(CS.steeringTorque)
     if not math.isfinite(tq):
       return "stale", rec
-    if bool(CS.steeringPressed) or tq * side < -PUSH_NM:
+    if pushes(tq, side):
       self.push_since = now if self.push_since is None else self.push_since
       self.push_at = now
       if now - self.push_since > PUSH_S:
@@ -383,7 +398,6 @@ class Boost:
       cmd = math.nan if cmd is None else float(cmd)
       angle = float(CS.steeringAngleDeg)
       tq = float(CS.steeringTorque)
-      pressed = bool(CS.steeringPressed)
     except Exception:
       return
     if not (math.isfinite(cmd) and math.isfinite(angle) and math.isfinite(tq)):
@@ -409,7 +423,7 @@ class Boost:
       self.slow_quiet = None
     # the same turn on both paths: a turn_phase turn toward this side, still on its way in
     same = rec is not None and rec["side"] == self.slow_side and rec["phase"] in ("entry", "exit")
-    if pressed or tq * self.slow_side < -PUSH_NM:
+    if pushes(tq, self.slow_side):
       self.slow_push_since = now if self.slow_push_since is None else self.slow_push_since
       self.slow_push_at = now
       if now - self.slow_push_since > PUSH_S:
@@ -505,6 +519,8 @@ class Boost:
       self._faults(CS, lat_active, applied, now)
 
       why, rec = self._judge(CS, lat_active, now, cmd)
+      if why is None and bool(CS.steeringPressed):
+        why = "pressed"
       nm = min(MAX_NM, max(STOCK_NM, level_to_nm(self.level))) if why is None else STOCK_NM
       if nm <= STOCK_NM:
         why = why or "level"

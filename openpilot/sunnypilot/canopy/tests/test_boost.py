@@ -179,8 +179,8 @@ def test_desire_ended_is_stock(tmp_path):
 
 def test_driver_push_ends_boost_for_the_rest_of_the_turn(tmp_path):
   b, clock, target, refresh = boosted(tmp_path)
-  assert frames(b, clock, CS(pressed=True), n=1, refresh=refresh) == 1.0          # at once
-  frames(b, clock, CS(pressed=True), n=15, refresh=refresh)                       # held past PUSH_S
+  assert frames(b, clock, CS(torque=-1.5), n=1, refresh=refresh) == 1.0          # at once
+  frames(b, clock, CS(torque=-1.5), n=17, refresh=refresh)                       # held past PUSH_S
   assert frames(b, clock, CS(), n=50, refresh=refresh) == 1.0 and b.why == "push"  # let go: still stock this turn
   assert [e["why"] for e in events(tmp_path) if e["event"] == "boost_off"] == ["push"]
   assert frames(b, clock, CS(), refresh=lambda: phase(tmp_path, clock, ep=2)) == 1.5  # the next turn earns it again
@@ -191,11 +191,45 @@ def test_torque_against_the_turn_is_a_push(tmp_path):
   assert frames(b, clock, CS(torque=-1.5), n=1, refresh=refresh) == 1.0 and b.why == "push"
 
 
+@pytest.mark.parametrize("pressed,torque", [(True, 0.0), (True, 3.5), (False, 3.5), (True, -1.2), (False, -1.2)])
+def test_helping_or_resting_hand_never_cancels(tmp_path, pressed, torque):
+  """Mark, Dec 17: only a real push cancels. steeringPressed alone, torque with the turn however hard, or against it
+  under PUSH_NM (a resting hand), held for a second: Boost pauses while pressed and is back once the hand eases."""
+  b, clock, _, refresh = boosted(tmp_path, side=1)
+  assert frames(b, clock, CS(pressed=pressed, torque=torque), n=100, refresh=refresh) == (1.0 if pressed else 1.5)
+  assert b.why == ("pressed" if pressed else None) and b.done_ep is None
+  assert frames(b, clock, CS(), n=20, refresh=refresh) == 1.5
+
+
+@pytest.mark.parametrize("pressed,torque", [(True, 0.0), (True, 3.5), (False, 3.5), (False, -1.2)])
+def test_helping_or_resting_hand_never_cancels_the_slow_turn(tmp_path, pressed, torque):
+  b, clock, _ = make(tmp_path)
+  assert frames(b, clock, slow_cs(angle=10.0, pressed=pressed, torque=torque), cmd=30.0, n=100) == \
+    (1.0 if pressed else 1.5)
+  assert b.slow_done is None
+  assert frames(b, clock, slow_cs(angle=10.0), cmd=30.0, n=20) == 1.5
+
+
+def test_pressed_is_stock_on_the_frame_and_logged(tmp_path):
+  """The Nissan controller scales its torque down from LKAS_MAX_TORQUE while pressed; from stock, not from Boost."""
+  b, clock, target, refresh = boosted(tmp_path)
+  assert frames(b, clock, CS(pressed=True, torque=2.0), n=1, refresh=refresh) == 1.0
+  assert target.LKAS_MAX_TORQUE == 1.0
+  assert [e["why"] for e in events(tmp_path) if e["event"] == "boost_off"] == ["pressed"]
+
+
+def test_a_right_turn_push_is_positive_torque(tmp_path):
+  b, clock, _, refresh = boosted(tmp_path, side=-1)
+  assert frames(b, clock, CS(torque=-3.0), n=50, refresh=refresh) == 1.5            # helping a right turn
+  frames(b, clock, CS(torque=1.5), n=17, refresh=refresh)
+  assert frames(b, clock, CS(), n=50, refresh=refresh) == 1.0 and b.why == "push"
+
+
 def test_a_short_blip_still_blocks_for_push_s(tmp_path):
   b, clock, _, refresh = boosted(tmp_path)
-  frames(b, clock, CS(pressed=True), n=1, refresh=refresh)
-  assert frames(b, clock, CS(), n=5, refresh=refresh) == 1.0                      # within 0.1 s of the blip
-  assert frames(b, clock, CS(), n=10, refresh=refresh) == 1.5                     # a blip is not a held push
+  frames(b, clock, CS(torque=-1.5), n=1, refresh=refresh)
+  assert frames(b, clock, CS(), n=5, refresh=refresh) == 1.0                      # within PUSH_S of the blip
+  assert frames(b, clock, CS(), n=12, refresh=refresh) == 1.5                     # a blip is not a held push
 
 
 @pytest.mark.parametrize("mph,a", [(MAX_MPH, 0.0), (MAX_MPH + 2.0, 0.0), (MAX_MPH - 0.3, 1.5)])
@@ -413,7 +447,7 @@ def test_return_times_out_after_four_seconds(tmp_path):
 def test_driver_press_cuts_the_return_for_the_turn(tmp_path):
   b, clock, _, refresh = returning(tmp_path)
   assert frames(b, clock, CS(angle=80.0), cmd=40.0, refresh=refresh) == 1.5
-  frames(b, clock, CS(angle=80.0, pressed=True), cmd=40.0, n=15, refresh=refresh)
+  frames(b, clock, CS(angle=80.0, torque=-1.5), cmd=40.0, n=17, refresh=refresh)
   assert frames(b, clock, CS(angle=80.0), cmd=40.0, n=50, refresh=refresh) == 1.0 and b.why == "push"
 
 
@@ -576,8 +610,8 @@ def test_a_new_slow_turn_after_the_command_settles(tmp_path):
 def test_driver_push_ends_the_slow_turn(tmp_path):
   b, clock, _ = make(tmp_path)
   assert frames(b, clock, slow_cs(angle=10.0), cmd=30.0) == 1.5
-  assert frames(b, clock, slow_cs(angle=10.0, pressed=True), cmd=30.0, n=1) == 1.0     # at once
-  frames(b, clock, slow_cs(angle=10.0, pressed=True), cmd=30.0, n=15)
+  assert frames(b, clock, slow_cs(angle=10.0, torque=-1.5), cmd=30.0, n=1) == 1.0     # at once
+  frames(b, clock, slow_cs(angle=10.0, torque=-1.5), cmd=30.0, n=17)
   assert frames(b, clock, slow_cs(angle=10.0), cmd=40.0, n=50) == 1.0 and b.why == "push"
   frames(b, clock, slow_cs(angle=0.0), cmd=0.0, n=int(bm.END_S / 0.01) + 5)
   assert frames(b, clock, slow_cs(angle=10.0), cmd=30.0) == 1.5                        # the next turn earns it
@@ -593,7 +627,7 @@ def test_a_push_in_the_known_turn_holds_on_the_slow_path(tmp_path):
   b, clock, _ = make(tmp_path)
   refresh = lambda: phase(tmp_path, clock)  # noqa: E731
   assert frames(b, clock, slow_cs(angle=10.0), cmd=30.0, refresh=refresh) == 1.5
-  frames(b, clock, slow_cs(angle=10.0, pressed=True), cmd=30.0, n=15, refresh=refresh)
+  frames(b, clock, slow_cs(angle=10.0, torque=-1.5), cmd=30.0, n=17, refresh=refresh)
   refresh = lambda: phase(tmp_path, clock, phase="exit", desire=False)  # noqa: E731
   assert frames(b, clock, slow_cs(angle=10.0), cmd=40.0, n=50, refresh=refresh) == 1.0 and b.why == "push"
 
@@ -601,7 +635,7 @@ def test_a_push_in_the_known_turn_holds_on_the_slow_path(tmp_path):
 def test_a_push_in_the_slow_turn_holds_on_the_known_return(tmp_path):
   b, clock, _ = make(tmp_path)
   refresh = lambda: phase(tmp_path, clock, phase="exit", desire=False)  # noqa: E731
-  frames(b, clock, slow_cs(angle=10.0, pressed=True), cmd=30.0, n=15, refresh=refresh)
+  frames(b, clock, slow_cs(angle=10.0, torque=-1.5), cmd=30.0, n=17, refresh=refresh)
   refresh = lambda: phase(tmp_path, clock, phase="return")  # noqa: E731
   assert frames(b, clock, slow_cs(angle=60.0), cmd=20.0, n=20, refresh=refresh) == 1.0 and b.why == "push"
 
@@ -652,7 +686,7 @@ def test_slow_turn_faults_still_latch(tmp_path):
 def test_a_push_before_a_known_turn_began_does_not_block_it(tmp_path):
   """Replay 6e: a push held early in a long slow turn must not end Boost for a map turn that starts later in it."""
   b, clock, _ = make(tmp_path)
-  frames(b, clock, slow_cs(angle=10.0, pressed=True), cmd=30.0, n=15)
+  frames(b, clock, slow_cs(angle=10.0, torque=-1.5), cmd=30.0, n=17)
   assert frames(b, clock, slow_cs(angle=10.0), cmd=30.0, n=20) == 1.0 and b.why == "push"
   assert frames(b, clock, slow_cs(angle=10.0), cmd=30.0, refresh=lambda: phase(tmp_path, clock, ep=7)) == 1.5
   assert b.path == "known"

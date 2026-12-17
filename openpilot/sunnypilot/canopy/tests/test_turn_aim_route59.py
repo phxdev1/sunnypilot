@@ -155,9 +155,20 @@ def test_boost_only_on_the_way_in(tmp_path):
 
 
 def test_hands_on_the_wheel_keep_it_stock(tmp_path):
-  """right_1170: the AI steered, the driver held the wheel from the start and pushed it back at 1166.5 s."""
-  boosted, b = boost_over(tmp_path, TURNS["right_1170"], driver=True)
-  assert sum(0.01 for x in boosted if x[3] > 1.0) <= bm.PUSH_S
+  """right_1170: the AI steered, the driver held the wheel from the start and pushed it back at 1166.5 s. Mark, Dec 17:
+  only a real push cancels. Pressed (about 2 Nm with the turn) it is stock; the hand resting after (not pressed,
+  under PUSH_NM against) earns Boost; from the push back on it is stock."""
+  turn = TURNS["right_1170"]
+  rows = {r[0]: r for r in turn["rows"]}
+  fields = DATA["fields"]
+  pressed, torque = fields.index("pressed"), fields.index("torque")
+  boosted, b = boost_over(tmp_path, turn, driver=True)
+  on = [x for x in boosted if x[3] > 1.0]
+  assert on
+  for x in on:
+    r = rows[x[0]]
+    assert not r[pressed] and not bm.pushes(r[torque], turn["side"])
+  assert all(x[3] == 1.0 for x in boosted if x[0] >= 1166.4)
 
 
 def test_default_target_never_boosts(tmp_path):

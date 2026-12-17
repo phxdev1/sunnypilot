@@ -7,12 +7,17 @@ This file only carries the controller; its numbers are in turn_model_weights.jso
 Per card frame, after Boost.update and before CI.apply, update() returns (angle command, torque limit). It only
 ever narrows toward stock:
   - switched off (ENABLE_PATH) or without valid weights it does nothing: the command and Boost's grant go through
+  - without a known turn (no fresh turn_phase record in entry or return with a known target) it adds no lead and
+    leaves Boost's grant as it is, so Boost's slow path (every slow turn's entry) keeps working with the model on
   - the torque limit is never above what Boost granted this frame, and drops to stock when the weights say the wheel
     is not behind the command, or on any of the doubts below (Boost's own envelope, latch and gates stay in charge)
   - the lead is added only while all of these are positively true, else the command passes through unchanged:
     weights loaded and valid, no Boost fault latch (memory or file), lateral active, no steerFaultTemporary, a
     fresh turn_phase record in entry or return with a known target (route, map, habit), under MAX_MPH, finite
-    inputs, a fresh command history, and the driver has not pushed in this turn (a push cancels for the turn)
+    inputs, a fresh command history, and the driver is not pushing and has not pushed in this turn. Boost's hand
+    rule: torque against the turn over boost.PUSH_NM drops the lead on the frame, held over boost.PUSH_S it cancels
+    for the turn; torque with the turn (a hand helping) and steeringPressed alone never cancel. steeringPressed
+    still drops the held lead on the frame, as it pauses Boost: the Leaf's EPS faults start under a pressed hand
   - the lead is clamped to LEAD_MAX_DEG whatever the weights say, and the Nissan controller's own rate limit and
     the panda's limits still apply after it
 The law runs at 20 Hz (every STEP_FRAMES card frames) and holds between.
@@ -24,6 +29,7 @@ import os
 import numpy as np
 
 from openpilot.sunnypilot.canopy import turn_phase
+from openpilot.sunnypilot.canopy.boost import PUSH_S, pushes
 
 WEIGHTS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "turn_model_weights.json")
 ENABLE_PATH = "/data/canopy/turn_model_on"   # off unless this file holds 1
@@ -34,13 +40,13 @@ LEAD_MAX_DEG = 20.0      # hard ceiling on the lead whatever the weights say
 STEP_FRAMES = 5          # card runs at 100 Hz; the law at 20 Hz
 DT = 0.05
 STALE_S = 0.2            # the command history must be this fresh
-PUSH_NM = 1.0
 RATE_TAU_S = 0.15        # command rate smoothing
 FAULT_MIN_MS = 2.0       # Boost's: a fault under this speed is a start-up fault, not ours
 LEAD_ON_DEG = 0.5        # a lead this big counts as applied for the fault latch
 STOCK_NM = 1.0
 PHASES = {"entry": 1, "return": 2}
-PASS = ("off", "weights")   # the model is not in play: Boost's own grant goes through untouched
+# the model is not in play (off, no weights, no known turn): Boost's own grant goes through untouched
+PASS = ("off", "weights", "phase", "phase_stale", "target")
 
 
 # ---- the law (numpy; arrays or scalars, so the offline replay runs exactly this) ----
@@ -127,6 +133,9 @@ class TurnModel:
     self.cmd_prev_t = None
     self.rate = 0.0
     self.cancel_ep = None
+    self.side = 0                # the known turn the last step read: its side and episode
+    self.ep = None
+    self.push_since = None
     self.why = "start"
     self.latched = False
     self.fault_prev = False
@@ -167,10 +176,13 @@ class TurnModel:
       stale = self.cmd_prev_t is None or not (0.0 < now - self.cmd_prev_t <= STALE_S)
       if self.frame % STEP_FRAMES == 0 or stale:
         self._step(CS, lat_active, cmd, boost, now)
+      pushing = self._push(CS, now)
       # between 20 Hz steps the held lead still drops on the frame anything safety related changes
       if self.why is None and (self.latched or lat_active is not True or bool(CS.steerFaultTemporary) or
                                bool(CS.steeringPressed)):
         self._stock("latch" if self.latched else "frame")
+      if self.why is None and pushing:
+        self._stock("push")
       self.applied = 0.0
       if self.why in PASS:
         return cmd, boost_nm
@@ -186,6 +198,18 @@ class TurnModel:
         return float(cmd), stock_nm
       except Exception:
         return cmd, stock_nm
+
+  def _push(self, CS, now):
+    """Every frame, in the known turn the last step read: True while the driver pushes against it. Held over PUSH_S,
+    the model is cancelled for that turn."""
+    tq = float(CS.steeringTorque)
+    if self.ep is None or not (math.isfinite(tq) and pushes(tq, self.side)):
+      self.push_since = None
+      return False
+    self.push_since = now if self.push_since is None else self.push_since
+    if now - self.push_since > PUSH_S:
+      self.cancel_ep = self.ep
+    return True
 
   def _fault(self, CS, lat_active, boost):
     """Boost's latch, shared: a steerFaultTemporary that starts while a lead is applied, lateral active and above
@@ -226,7 +250,7 @@ class TurnModel:
       return self._stock("fault")
     rec, why = turn_phase.read(self.phase_path, now)
     if rec is None:
-      return self._stock("stale" if why == "stale" else "phase")
+      return self._stock("phase_stale" if why == "stale" else "phase")
     phase = PHASES.get(rec["phase"])
     side = rec["side"]
     if phase is None or side not in (-1, 1):
@@ -236,9 +260,9 @@ class TurnModel:
     tq = float(CS.steeringTorque)
     if not math.isfinite(tq):
       return self._stock("stale")
-    if bool(CS.steeringPressed) or tq * side < -PUSH_NM:
-      self.cancel_ep = rec["ep"]
-    if self.cancel_ep == rec["ep"]:
+    if (side, rec["ep"]) != (self.side, self.ep):
+      self.side, self.ep, self.push_since = side, rec["ep"], None
+    if self.cancel_ep == rec["ep"] or self.push_since is not None:
       return self._stock("push")
     v = max(float(CS.vEgo), float(CS.vEgoRaw))
     ang = float(CS.steeringAngleDeg)

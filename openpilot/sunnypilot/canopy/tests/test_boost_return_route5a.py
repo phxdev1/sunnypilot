@@ -121,14 +121,17 @@ def test_a_slow_return_stops_at_four_s(tmp_path):
 
 
 @pytest.mark.parametrize("name", UNWINDS)
-def test_driver_press_cuts_the_return(tmp_path, name):
+def test_a_real_push_cuts_the_return(tmp_path, name):
+  """Torque against the turn over PUSH_NM is stock on the frame; held past PUSH_S, for the rest of the turn."""
   out, _ = replay(tmp_path, name, driver=True)
-  press = [i for i, (f, _) in enumerate(out) if f["pr"]]
-  for i in press:
+  side = SERIES[name]["side"] or 1
+  push = [i for i, (f, _) in enumerate(out) if bm.pushes(f["tq"], side)]
+  for i in push:
     assert out[i][1] == 1.0
-  held = next((i for i in press if all(out[j][0]["pr"] for j in range(i, min(len(out), i + 12)))), None)
+  n = int(round(bm.PUSH_S / 0.01)) + 1
+  held = next((i for i in push if all(bm.pushes(out[j][0]["tq"], side) for j in range(i, min(len(out), i + n)))), None)
   if held is not None:
-    assert all(nm == 1.0 for _, nm in out[held:])
+    assert all(nm == 1.0 for _, nm in out[held + n - 1:])
 
 
 def test_the_entry_rules_still_hold_on_the_way_out(tmp_path):

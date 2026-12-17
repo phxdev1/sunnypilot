@@ -215,33 +215,41 @@ def stock(out, cmds):
   return all(o[0] == c and o[1] == 1.0 for o, c in zip(out, cmds))
 
 
+def passes(out, cmds, nm=1.5):
+  """Past the first step (the command history warming up is stock): no lead and Boost's grant as it is."""
+  k = tm.STEP_FRAMES - 1
+  return all(o[0] == c and o[1] == nm for o, c in zip(out[k:], cmds[k:]))
+
+
 def settle(tmp_path, **kw):
   m, clock = make(tmp_path)
   run(m, clock, tmp_path, CS(angle=10.0), ramp(), **kw)
   return m, clock
 
 
-def test_stale_phase_is_stock(tmp_path):
+def test_stale_phase_leaves_boost_alone(tmp_path):
   m, clock = make(tmp_path)
   cmds = ramp()
   out = run(m, clock, tmp_path, CS(angle=10.0), cmds, age=0.5)
-  assert stock(out, cmds) and m.why == "stale"
+  assert passes(out, cmds) and m.why == "phase_stale"
 
 
-def test_no_phase_record_is_stock(tmp_path):
+def test_no_phase_record_leaves_boost_alone(tmp_path):
   m, clock = make(tmp_path)
   cmds = ramp()
   out = run(m, clock, tmp_path, CS(angle=10.0), cmds, phase=False)
-  assert stock(out, cmds)
+  assert passes(out, cmds)
 
 
 @pytest.mark.parametrize("kw", [{"source": "default"}, {"target": 0.0}, {"phase": "exit"}, {"phase": "none"},
                                 {"side": 0}])
-def test_unknown_turn_is_stock(tmp_path, kw):
+def test_unknown_turn_leaves_boost_alone(tmp_path, kw):
+  """No known turn: no lead, and Boost's grant (its slow path, every slow turn's entry) goes through as it is."""
   m, clock = make(tmp_path)
   cmds = ramp()
   out = run(m, clock, tmp_path, CS(angle=10.0), cmds, **kw)
-  assert stock(out, cmds)
+  assert passes(out, cmds)
+  assert passes(run(m, clock, tmp_path, CS(angle=10.0), cmds, boost_nm=1.0, **kw), cmds, 1.0)
 
 
 def test_lat_off_is_stock(tmp_path):
@@ -289,7 +297,7 @@ def test_command_gap_restarts_rate(tmp_path):
 
 
 def test_held_lead_drops_on_the_frame(tmp_path):
-  for cs in (CS(angle=10.0, fault=True), CS(angle=10.0, pressed=True)):
+  for cs in (CS(angle=10.0, fault=True), CS(angle=10.0, torque=-1.5), CS(angle=10.0, pressed=True, torque=2.0)):
     m, clock = settle(tmp_path)
     assert m.why is None
     clock.t += 0.01
@@ -304,7 +312,7 @@ def test_held_lead_drops_on_the_frame(tmp_path):
 
 def test_push_cancels_for_the_turn(tmp_path):
   m, clock = settle(tmp_path)
-  run(m, clock, tmp_path, CS(angle=10.0, pressed=True), ramp(10))
+  run(m, clock, tmp_path, CS(angle=10.0, torque=-1.5), ramp(17))
   cmds = ramp()
   out = run(m, clock, tmp_path, CS(angle=10.0), cmds)
   assert stock(out, cmds) and m.why == "push"
@@ -312,11 +320,31 @@ def test_push_cancels_for_the_turn(tmp_path):
   assert m.why is None and out[-1][0] != cmds[-1]
 
 
-def test_torque_against_the_turn_cancels(tmp_path):
+def test_a_short_push_only_pauses(tmp_path):
   m, clock = settle(tmp_path)
-  run(m, clock, tmp_path, CS(angle=10.0, torque=-1.5), ramp(10))
-  cmds = ramp()
-  assert stock(run(m, clock, tmp_path, CS(angle=10.0), cmds), cmds)
+  out = run(m, clock, tmp_path, CS(angle=10.0, torque=-1.5), ramp(5))
+  assert stock(out, ramp(5))
+  run(m, clock, tmp_path, CS(angle=10.0), ramp(20))
+  assert m.why is None and m.cancel_ep is None
+
+
+@pytest.mark.parametrize("pressed,torque", [(True, 0.0), (True, 3.5), (False, 3.5), (True, -1.2), (False, -1.2)])
+def test_helping_or_resting_hand_never_cancels(tmp_path, pressed, torque):
+  """Boost's hand rule: steeringPressed alone, torque with the turn, or a resting hand under PUSH_NM never cancel.
+  Pressed pauses the lead, like Boost; it is back once the hand eases."""
+  m, clock = settle(tmp_path)
+  out = run(m, clock, tmp_path, CS(angle=10.0, pressed=pressed, torque=torque), ramp(100))
+  assert m.cancel_ep is None and (stock(out[5:], ramp(100)[5:]) if pressed else out[-1][0] != ramp(100)[-1])
+  out = run(m, clock, tmp_path, CS(angle=10.0), ramp(20))
+  assert m.why is None and out[-1][0] != ramp(20)[-1]
+
+
+def test_a_right_turn_push_is_positive_torque(tmp_path):
+  m, clock = settle(tmp_path, side=-1)
+  run(m, clock, tmp_path, CS(angle=10.0, torque=-3.0), ramp(50), side=-1)
+  assert m.cancel_ep is None
+  run(m, clock, tmp_path, CS(angle=10.0, torque=1.5), ramp(17), side=-1)
+  assert m.cancel_ep == 1
 
 
 # ---- the fault latch, shared with Boost ----
