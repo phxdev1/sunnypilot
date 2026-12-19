@@ -64,6 +64,11 @@ the tailnet and nowhere else (not from the LTE side, not from home Wi-Fi).
                "age_s"}, nearest first, at most 8. GET /rear answers {"rear": ...} and the bus carries it (topic "rear",
                key "around") at most 2/s. Display and logging only: the live blind spot still comes from leaf_bsm.py
                in card, and nothing that steers or changes lanes reads this. /data/canopy/rear_off stops it.
+  /hud "lanechange" (Dec 19): a lane change Canopy announces before it moves (canopy/lc_announce.py), from
+               /dev/shm/canopy/lane_change.json while under 2 s old, else null: {"id", "phase": pause|blocked|go|cancel|chime,
+               "side", "reason", "why", "left_s", "pause_s", "cue": announce|cancel|chime, "text", "seq", "ct"}. Nav says
+               `text` once per `seq`. GET /lanechange answers {"lanechange": ...}; POST /lanechange/cancel (Nav's swipe,
+               body {"id"} optional) cancels the pause, and Canopy says "Staying in lane".
 
 /hud "lead" also carries "kind" (sedan, hatchback, suv, pickup, van, semi, motorcycle, bus, unknown),
                "kind_conf", "make", "model", "color" (null under the 0.8 bar) and "plate" (null unless read),
@@ -102,6 +107,7 @@ from openpilot.sunnypilot.canopy import green_wave
 from openpilot.sunnypilot.canopy import heads as canopy_heads
 from openpilot.sunnypilot.canopy import hotspot_prefer
 from openpilot.sunnypilot.canopy import keepalive
+from openpilot.sunnypilot.canopy import lc_announce
 from openpilot.sunnypilot.canopy import leadkind
 from openpilot.sunnypilot.canopy import lookahead_local
 from openpilot.sunnypilot.canopy import mark_line
@@ -620,6 +626,30 @@ def _xs(xyz, idx):
   return [_r(x[i], 1) for i in idx if i < len(x)]
 
 
+_lc = {"mtime": None, "data": None}
+
+
+def lane_change():
+  """lc_announce's state as modeld wrote it (canopy/lc_announce.py), only while under NAV_MAX_AGE_S old."""
+  try:
+    st = os.stat(lc_announce.LIVE_PATH)
+  except OSError:
+    return None
+  if time.time() - st.st_mtime > NAV_MAX_AGE_S:
+    return None
+  key = (st.st_mtime_ns, st.st_size, st.st_ino)
+  if key != _lc["mtime"]:
+    _lc["mtime"] = key
+    try:
+      with open(lc_announce.LIVE_PATH) as f:
+        d = json.load(f)
+      _lc["data"] = {k: d.get(k) for k in ("id", "phase", "side", "reason", "why", "left_s", "pause_s", "cue", "text",
+                                           "seq", "ct")} if isinstance(d, dict) and d.get("id") is not None else None
+    except (OSError, ValueError, TypeError):
+      _lc["data"] = None
+  return _lc["data"]
+
+
 def build_frame(sm) -> dict:
   md = sm["modelV2"]
   cs = sm["carState"]
@@ -651,6 +681,7 @@ def build_frame(sm) -> dict:
     "nav_lanes": nav_lanes(),
     "rear": rear_frame(),
     "closure": closure(),
+    "lanechange": lane_change(),
   }
   lk = None
   try:
@@ -1319,6 +1350,17 @@ class H(BaseHTTPRequestHandler):
       except Exception as e:
         code, reply = 500, {"ok": False, "error": type(e).__name__}
       return self._json(code, reply)
+    if path == "/lanechange/cancel":
+      # Nav's swipe on the lane change card: cancels the announced change while it pauses
+      cid = None
+      try:
+        n = int(self.headers.get("Content-Length") or 0)
+        if n:
+          d = json.loads(self.rfile.read(min(n, 512)) or b"{}")
+          cid = int(d["id"]) if isinstance(d, dict) and d.get("id") is not None else None
+      except (ValueError, OSError, TypeError, KeyError):
+        cid = None
+      return self._json(200, {"ok": lc_announce.request_cancel(cid=cid)})
     if path == "/parking":
       # the head unit's Park button: the same one-shot request the comma's own chip writes
       try:
@@ -1379,6 +1421,8 @@ class H(BaseHTTPRequestHandler):
       return self._json(200, snap)
     if path == "/parking":
       return self._json(200, {"parking": parking_state()})
+    if path == "/lanechange":
+      return self._json(200, {"lanechange": lane_change()})
     if path == "/garage":
       return self._json(200, {"garage": garage_state()})
     if path == "/lot":

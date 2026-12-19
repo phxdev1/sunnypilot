@@ -74,6 +74,26 @@ def speed_limit_pre_active_alert(CP: car.CarParams, CS: car.CarState, sm: messag
     Priority.LOW, VisualAlert.none, AudibleAlertSP.promptSingleLow, .1)
 
 
+_lc_reader = None
+
+
+def canopy_lane_change_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMaster, metric: bool, soft_disable_time: int, personality) -> Alert:
+  # Canopy announce (lc_announce.py): the countdown before a lane change Canopy starts, from modeld's live file
+  global _lc_reader
+  from openpilot.sunnypilot.canopy.lc_announce import CueReader, countdown_text
+  if _lc_reader is None:
+    _lc_reader = CueReader()
+  _lc_reader.poll()
+  d = _lc_reader.data or {}
+  head, sub = countdown_text(d)
+  sound = AudibleAlertSP.canopyLaneChangeLeft if d.get("side", "left") == "left" else AudibleAlertSP.canopyLaneChangeRight
+  return Alert(
+    head,
+    sub,
+    AlertStatus.userPrompt, AlertSize.mid,
+    Priority.MID, VisualAlert.none, sound, .1)
+
+
 class EventsSP(EventsBase):
   def __init__(self):
     super().__init__()
@@ -402,6 +422,32 @@ EVENTS_SP: dict[int, dict[str, Alert | AlertCallbackType]] = {
       "",
       AlertStatus.normal, AlertSize.none,
       Priority.MID, VisualAlert.none, AudibleAlertSP.canopyGreenLight, 3.),
+  },
+
+  # Canopy announce, pause, then move (Mark, Dec 19): the countdown with the chime (Zia's line once the slot file is
+  # on the comma), "Staying in lane" when he cancels, and a chime alone for a change his own nudge starts.
+  EventNameSP.canopyLaneChangeLeft: {
+    ET.PERMANENT: canopy_lane_change_alert,
+  },
+
+  EventNameSP.canopyLaneChangeRight: {
+    ET.PERMANENT: canopy_lane_change_alert,
+  },
+
+  EventNameSP.canopyLaneChangeStay: {
+    ET.PERMANENT: Alert(
+      "Staying in lane",
+      "",
+      AlertStatus.normal, AlertSize.small,
+      Priority.MID, VisualAlert.none, AudibleAlertSP.canopyLaneChangeStay, 2.),
+  },
+
+  EventNameSP.canopyLaneChangeChime: {
+    ET.PERMANENT: Alert(
+      "",
+      "",
+      AlertStatus.normal, AlertSize.none,
+      Priority.MID, VisualAlert.none, AudibleAlertSP.promptSingleHigh, 1.),
   },
 
   EventNameSP.e2eChime: {

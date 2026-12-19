@@ -26,6 +26,7 @@ from openpilot.sunnypilot.canopy.auto_resume import AutoResumeShadow
 from openpilot.sunnypilot.canopy.lane_hold import LaneHold
 from openpilot.sunnypilot.canopy.trouble_spot import TroubleSpots
 from openpilot.sunnypilot.canopy.curve_regen import CurveRegen
+from openpilot.sunnypilot.canopy.lc_announce import CueReader as LaneChangeCues
 from openpilot.common.swaglog import cloudlog
 
 LongitudinalPlanSource = custom.LongitudinalPlanSP.LongitudinalPlanSource
@@ -45,6 +46,7 @@ class LongitudinalPlannerSP:
     self.lane_drop = LaneDrop()
     self.closure_prompts = ClosurePrompts()
     self.lane_hold = LaneHold()
+    self.lc_cues = LaneChangeCues()
     self.red_light = RedLight()
     self.parking = Parking()
     self.auto_resume = AutoResumeShadow()
@@ -99,6 +101,20 @@ class LongitudinalPlannerSP:
                             kind, custom.OnroadEventSP.EventName.canopyClosureTakeOver))
     except Exception:
       cloudlog.exception("canopy closure prompt failed")
+
+    # Canopy: announce, pause, then move (lc_announce in modeld decides): the countdown while the pause runs,
+    # "Staying in lane" once on a cancel, and the chime once when his own nudge starts a change
+    try:
+      cue, countdown = self.lc_cues.poll()
+      if countdown is not None:
+        self.events_sp.add(custom.OnroadEventSP.EventName.canopyLaneChangeLeft if countdown.get("side") == "left"
+                           else custom.OnroadEventSP.EventName.canopyLaneChangeRight)
+      if cue is not None and cue[0] == "cancel":
+        self.events_sp.add(custom.OnroadEventSP.EventName.canopyLaneChangeStay)
+      elif cue is not None and cue[0] == "chime":
+        self.events_sp.add(custom.OnroadEventSP.EventName.canopyLaneChangeChime)
+    except Exception:
+      cloudlog.exception("canopy lane change announce failed")
 
     # Canopy: hold-to-merge toward the route's exit lane, and a chime when a lane change is done but
     # the blinker is still on

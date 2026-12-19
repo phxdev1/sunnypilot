@@ -52,6 +52,11 @@ SLOTS = {
   "curve_warn": ("canopyCurveWarn", "warning.wav"),
   # Curve regen: a cancel showed weak regen, so e-Pedal is off and regen won't be planned. Once per drive.
   "regen_off": ("canopyRegenOff", "prompt_single_low.wav"),
+  # Announce before a lane change Canopy starts (lc_announce.py): a chime, then Zia "Changing lanes left." as the
+  # countdown starts, and "Staying in lane." when he cancels it. Nav speaks the full line when it is connected.
+  "lane_change_left": ("canopyLaneChangeLeft", "prompt_single_high.wav"),
+  "lane_change_right": ("canopyLaneChangeRight", "prompt_single_high.wav"),
+  "lane_change_stay": ("canopyLaneChangeStay", "prompt_single_low.wav"),
 }
 
 

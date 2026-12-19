@@ -134,6 +134,9 @@ struct SelfdriveStateSP @0x81c2f05a394cf4af {
     canopyParkingEnd @50;
     canopyCurveWarn @51;
     canopyRegenOff @52;
+    canopyLaneChangeLeft @53;
+    canopyLaneChangeRight @54;
+    canopyLaneChangeStay @55;
   }
 }
 
@@ -405,6 +408,10 @@ struct OnroadEventSP @0xda96579883444c35 {
     canopyClosureLeft @45;
     canopyClosureRight @46;
     canopyClosureTakeOver @47;
+    canopyLaneChangeLeft @48;
+    canopyLaneChangeRight @49;
+    canopyLaneChangeStay @50;
+    canopyLaneChangeChime @51;
   }
 }
 

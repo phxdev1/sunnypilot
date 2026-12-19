@@ -8,6 +8,7 @@ from openpilot.sunnypilot.canopy.blinker_intent import BlinkerIntent
 from openpilot.sunnypilot.canopy import params_file
 from openpilot.sunnypilot.canopy.bsm_abort import BsmAbortWindow, side_occupied
 from openpilot.sunnypilot.canopy.closure_move import ClosureMove, LanePosition
+from openpilot.sunnypilot.canopy.lc_announce import LaneChangeAnnounce, GO, CANCEL
 from openpilot.sunnypilot.canopy.route_turn import RouteTurn
 from openpilot.sunnypilot.canopy.turn_finish import TurnFinish
 from openpilot.sunnypilot.canopy.turn_geometry import TurnGeometry
@@ -35,8 +36,8 @@ LANE_CHANGE_ABORT_SPEED = 20 * CV.MPH_TO_MS
 TURN_ANGLE_DEG = 30.0
 LANE_CHANGE_TIME_MAX = 10.
 LANE_CHANGE_START_TIME = 0.5
-# Canopy: a live intent change (no nudge) waits 1 s after blinker-on, giving him a beat to cancel a
-# flick of the stalk before the car commits to the change.
+# Canopy: a live intent change (no nudge) waits 1.5 s after blinker-on, giving him a beat to cancel a
+# flick of the stalk before the car commits to the change. With lc_announce on, its pause does this instead.
 INTENT_DELAY_FRAMES = int(1.5 / DT_MDL)
 
 TURN_DESIRES = {
@@ -132,6 +133,29 @@ class DesireHelper:
       self.closure = None
     self._intent_go = False        # Canopy: blinker_intent said lane change, gate live: no nudge needed
     self._intent_frames = 0        # Canopy: model frames in preLaneChange under this blinker, for the intent delay
+    try:
+      self.lc_announce = LaneChangeAnnounce()   # Canopy, Dec 19: announce, pause, then move (Mark: never silently)
+    except Exception:
+      self.lc_announce = None
+    self._lc_cancelled = False     # Canopy: he cancelled the announced change; nothing restarts under this blinker
+    self._lc_wait_dark = False     # Canopy: cancelled with the other blinker; no new change until both are dark
+
+  def _announce(self):
+    """lc_announce when it is on (no /data/canopy/lc_announce_off), else None: the old start, no pause."""
+    try:
+      return self.lc_announce if self.lc_announce is not None and self.lc_announce.enabled() else None
+    except Exception:
+      return None
+
+  def _change_reason(self, side):
+    """What the spoken line names: the lane-closure move, a held hold-to-merge, or a plain change."""
+    try:
+      cl = getattr(self, "closure", None)
+      if cl is not None and cl.cur is not None and cl._ctx.get("move") == side and cl.phase in ("prompted", "tapped", "wait"):
+        return "closure"
+    except Exception:
+      pass
+    return "hold" if self.hold_changes else ("intent" if self._intent_go else "auto")
 
   @staticmethod
   def get_lane_change_direction(CS):
@@ -194,6 +218,8 @@ class DesireHelper:
     self.lane_turn_direction = self.lane_turn_controller.get_turn_direction()
 
     if not lateral_active or self.lane_change_timer > LANE_CHANGE_TIME_MAX or self.alc.lane_change_set_timer == AutoLaneChangeMode.OFF:
+      if self.lc_announce is not None:
+        self.lc_announce.cancel("not_active", quiet=True)
       self.lane_change_state = LaneChangeState.off
       self.lane_change_direction = LaneChangeDirection.none
       self.lane_change_timer = 0.0
@@ -201,7 +227,10 @@ class DesireHelper:
     else:
       if self.lane_change_state == LaneChangeState.off:
         self.hold_changes = 0
-      if self.lane_change_state == LaneChangeState.off and one_blinker and not self.prev_one_blinker and not below_lane_change_speed:
+      if not (carstate.leftBlinker or carstate.rightBlinker):
+        self._lc_wait_dark = False
+      if self.lane_change_state == LaneChangeState.off and one_blinker and not self.prev_one_blinker and not below_lane_change_speed \
+         and not self._lc_wait_dark:
         self.lane_change_state = LaneChangeState.preLaneChange
         self.lane_change_timer = 0.0
         # Initialize lane change direction to prevent UI alert flicker
@@ -210,6 +239,9 @@ class DesireHelper:
         self._intent_frames = 0
         self._bsm_cancelled = False
         self._bsm_blocked = False
+        self._lc_cancelled = False
+        if self.lc_announce is not None:
+          self.lc_announce.on_blinker()
         if self.blinker_intent is not None and nudge_band:
           try:
             side = "left" if carstate.leftBlinker else "right"
@@ -219,8 +251,23 @@ class DesireHelper:
             self._intent_go = False
 
       elif self.lane_change_state == LaneChangeState.preLaneChange:
-        # Update lane change direction
-        self.lane_change_direction = self.get_lane_change_direction(carstate)
+        lc = self._announce()
+        pausing = lc is not None and lc.phase in ("pause", "blocked")
+        lc_side = lc.side if pausing else None
+        if pausing:
+          # Canopy: his blinker on the announced side. Dark at a tap's length is his tap ending: the change stands.
+          # Dark otherwise, both lit, or the other side, is him turning it off.
+          lit = carstate.leftBlinker if lc_side == "left" else carstate.rightBlinker
+          other = carstate.rightBlinker if lc_side == "left" else carstate.leftBlinker
+          if other:
+            lc.cancel("opposite_blinker")
+            self._lc_wait_dark = True   # the other side's signal is his "no", not a new change
+          elif lc.blinker_frame(lit, self._intent_frames * DT_MDL) == "off":
+            lc.cancel("blinker_off")
+        carried = lc is not None and lc.tap_carried
+        # Update lane change direction (held through a carried tap: the stalk is back, the change is not)
+        if not carried:
+          self.lane_change_direction = self.get_lane_change_direction(carstate)
 
         # Canopy: a hold that was allowed another change loses it the moment the route target is met
         if self.hold_changes and not self._hold_allows(self.lane_change_direction):
@@ -248,18 +295,57 @@ class DesireHelper:
                    self._since_brake >= NUDGE_NO_BRAKE_FRAMES and carstate.aEgo > NUDGE_MIN_ACCEL
         self._intent_frames += 1
         intent_ok = self._intent_go and not blindspot_detected and \
-                    self._intent_frames >= INTENT_DELAY_FRAMES and \
+                    (self._intent_frames >= INTENT_DELAY_FRAMES or lc is not None) and \
                     self._since_brake >= NUDGE_NO_BRAKE_FRAMES and carstate.aEgo > NUDGE_MIN_ACCEL
-        if not one_blinker or below_lane_change_speed:
+        his_nudge = (nudge_ok if nudge_band else torque_applied) and not self.alc.lane_change_blocked
+        start_ok = (torque_applied or intent_ok or self.alc.auto_lane_change_allowed) and not self.alc.lane_change_blocked
+        start = False
+        if (not one_blinker and not carried) or below_lane_change_speed:
+          if lc is not None and below_lane_change_speed:
+            lc.cancel("speed", quiet=True)
+          elif lc is not None:
+            lc.reset()
           self.lane_change_state = LaneChangeState.off
           self.lane_change_direction = LaneChangeDirection.none
           self.lane_change_timer = 0.0
           self._intent_go = False
+        elif self._lc_cancelled or (pausing and lc.phase == "cancel"):
+          self._lc_cancelled = True  # he said stay: a fresh signal asks again
+          self._intent_go = False
+        elif pausing:
+          # Canopy announce: the pause runs out (or he nudges it over) before any lateral move
+          going_left = lc_side == "left"
+          torque_against = carstate.steeringPressed and \
+                           ((carstate.steeringTorque < 0) if going_left else (carstate.steeringTorque > 0))
+          verdict = lc.step(DT_MDL, opposite=bool(carstate.rightBlinker if going_left else carstate.leftBlinker),
+                            torque_against=torque_against, brake=carstate.brakePressed, nudge=his_nudge,
+                            can_go=(intent_ok or (self.alc.auto_lane_change_allowed and not nudge_band)) and
+                                   not self.alc.lane_change_blocked,
+                            blindspot=blindspot_detected, mph=round(v_ego * CV.MS_TO_MPH))
+          if verdict == GO:
+            start = True
+          elif verdict == CANCEL:
+            self._lc_cancelled = True
+            if self.blinker_intent is not None and self._intent_go:
+              try:
+                self.blinker_intent.on_cancel(lc.why, v_ego * CV.MS_TO_MPH)
+              except Exception:
+                pass
+            self._intent_go = False
         elif nudge_band and not (nudge_ok or intent_ok):
           pass  # surface street: waits for his nudge; the blinker alone stays a turn
         elif self._bsm_cancelled:
           pass  # the blind spot cancelled one under this blinker: a fresh signal asks again
-        elif (torque_applied or intent_ok or self.alc.auto_lane_change_allowed) and not self.alc.lane_change_blocked:
+        elif start_ok:
+          side = "left" if self.lane_change_direction == LaneChangeDirection.left else "right"
+          if lc is None:
+            start = True
+          elif torque_applied:
+            start = True   # he chose it with his nudge: no pause, the chime only
+            lc.chime(side)
+          else:
+            lc.begin(side, self._change_reason(side), round(v_ego * CV.MS_TO_MPH))
+        if start:
           self.lane_change_state = LaneChangeState.laneChangeStarting
           self.lane_change_timer = 0.0
           self.bsm_window.reset()
@@ -402,4 +488,9 @@ class DesireHelper:
     except Exception:
       pass
 
+    if self.lc_announce is not None:
+      try:
+        self.lc_announce.tick()
+      except Exception:
+        pass
     self.alc.update_state()
