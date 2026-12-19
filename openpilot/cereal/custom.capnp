@@ -402,6 +402,9 @@ struct OnroadEventSP @0xda96579883444c35 {
     canopyParkingEnd @42;
     canopyCurveWarn @43;
     canopyRegenOff @44;
+    canopyClosureLeft @45;
+    canopyClosureRight @46;
+    canopyClosureTakeOver @47;
   }
 }
 

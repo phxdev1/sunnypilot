@@ -317,6 +317,13 @@ class RouteTurn:
     except Exception:
       return None
 
+  def located(self):
+    """(rid, along-route metres) of this frame's match on a usable route, else None. For closure_move."""
+    a = self._along
+    if not isinstance(a, float) or self._usable(self._wall) != "ok":
+      return None
+    return self.rid, a
+
   def _proj(self, lat, lon):
     return (lon * self._m_lon, (lat - self._lat0) * M_PER_DEG_LAT)
 

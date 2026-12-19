@@ -15,6 +15,9 @@ the tailnet and nowhere else (not from the LTE side, not from home Wi-Fi).
   /hud frame "v": 2 adds "lead.mph" (lead car speed over the ground) and "nav_lanes": the nav lane strip
                (lanes, current, target, confident) passed through from /dev/shm/canopy/nav_lanes.json while
                that file is under 2 s old, else null. The nav side writes it; hudd never guesses lanes.
+  /hud frame "closure": the lane closure ahead on the route as closure_move sees it (id, phase, why, dist_ft,
+               closed, move, age_s, veto, prompt, seq), from /dev/shm/canopy/closure_move.json while under 2 s
+               old, else null (also null with no closure being worked).
   /hud frame "signal": the comma's own read of the mapped signal it is closing on (canopy/signal_read.py):
                {m, state: red|green|unknown, conf, lat, lon}, or null when none is ahead. A plan read,
                never a colour read. It also goes to Forge on the bus (topic "signal", key "ahead",
@@ -569,6 +572,31 @@ def nav_lanes():
   return _nav["data"]
 
 
+CLOSURE = os.path.join(banner.BANNER_DIR, "closure_move.json")
+_closure = {"mtime": None, "data": None}
+
+
+def closure():
+  """closure_move's state as modeld wrote it (canopy/closure_move.py), only while under NAV_MAX_AGE_S old."""
+  try:
+    st = os.stat(CLOSURE)
+  except OSError:
+    return None
+  if time.time() - st.st_mtime > NAV_MAX_AGE_S:
+    return None
+  key = (st.st_mtime_ns, st.st_size, st.st_ino)
+  if key != _closure["mtime"]:
+    _closure["mtime"] = key
+    try:
+      with open(CLOSURE) as f:
+        d = json.load(f)
+      _closure["data"] = {k: d.get(k) for k in ("id", "phase", "why", "dist_ft", "closed", "move", "age_s", "veto",
+                                                "prompt", "seq")} if isinstance(d, dict) and d.get("id") else None
+    except (OSError, ValueError, TypeError):
+      _closure["data"] = None
+  return _closure["data"]
+
+
 def _r(v, n=2):
   return round(float(v), n)
 
@@ -620,6 +648,7 @@ def build_frame(sm) -> dict:
     "sound": int(ss.alertSound.raw),
     "nav_lanes": nav_lanes(),
     "rear": rear_frame(),
+    "closure": closure(),
   }
   lk = None
   try:

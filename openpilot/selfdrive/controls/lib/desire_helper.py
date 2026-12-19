@@ -7,6 +7,7 @@ from openpilot.sunnypilot.selfdrive.controls.lib.lane_turn_desire import LaneTur
 from openpilot.sunnypilot.canopy.blinker_intent import BlinkerIntent
 from openpilot.sunnypilot.canopy import params_file
 from openpilot.sunnypilot.canopy.bsm_abort import BsmAbortWindow, side_occupied
+from openpilot.sunnypilot.canopy.closure_move import ClosureMove, LanePosition
 from openpilot.sunnypilot.canopy.route_turn import RouteTurn
 from openpilot.sunnypilot.canopy.turn_finish import TurnFinish
 from openpilot.sunnypilot.canopy.turn_geometry import TurnGeometry
@@ -124,6 +125,11 @@ class DesireHelper:
       # Canopy: route_turn's lane lead-in. A Canopy hook must never stop modeld starting (Dec 9: a missing
       # lanes_now crashed DesireHelper() at startup), so a missing helper just turns the lead-in off.
       self.route_turn.lanes = getattr(self.blinker_intent, "lanes_now", None)
+    try:
+      self.closure = ClosureMove()   # Canopy, Dec 19: a lane closed ahead on the route -> the move away from it
+      self.lane_pos = LanePosition(self.blinker_intent)
+    except Exception:
+      self.closure = None
     self._intent_go = False        # Canopy: blinker_intent said lane change, gate live: no nudge needed
     self._intent_frames = 0        # Canopy: model frames in preLaneChange under this blinker, for the intent delay
 
@@ -164,7 +170,7 @@ class DesireHelper:
     return self._blinker_hold[0] > 0, self._blinker_hold[1] > 0
 
   def update(self, carstate, lateral_active, lane_change_prob, left_edge_detected=False, right_edge_detected=False,
-            lane_info=None, edges=None, gps=None, plan_xy=None, yaw_rate=None):
+            lane_info=None, edges=None, gps=None, plan_xy=None, yaw_rate=None, far=None):
     carstate = _HeldBlinkers(carstate, *self._hold_blinkers(carstate.leftBlinker, carstate.rightBlinker))
     if self.blinker_intent and edges and lane_info:
       try:
@@ -284,9 +290,14 @@ class DesireHelper:
 
         slowed_to_turn = v_ego < LANE_CHANGE_ABORT_SPEED or (nudge_band and abs(carstate.steeringAngleDeg) > TURN_ANGLE_DEG)
         if opposite_blinker or torque_against or blindspot_ahead or slowed_to_turn:
+          reason = "opposite_blinker" if opposite_blinker else \
+                   "torque_against" if torque_against else "blindspot" if blindspot_ahead else "slowed_to_turn"
+          if self.closure is not None:
+            try:
+              self.closure.on_cancel("left" if going_left else "right", reason)
+            except Exception:
+              pass
           if self._intent_go and self.blinker_intent is not None:
-            reason = "opposite_blinker" if opposite_blinker else \
-                     "torque_against" if torque_against else "blindspot" if blindspot_ahead else "slowed_to_turn"
             try:
               self.blinker_intent.on_cancel(reason, v_ego * CV.MS_TO_MPH)
             except Exception:
@@ -309,6 +320,11 @@ class DesireHelper:
 
         elif lane_change_prob < 0.02 and self.lane_change_timer >= LANE_CHANGE_START_TIME:
           self._intent_go = False
+          if self.closure is not None:
+            try:
+              self.closure.on_done("left" if going_left else "right")
+            except Exception:
+              pass
           if not going_left:
             cloudlog.event("canopy_right_change", phase="done", bs_seen=self._right_bs_seen, t=round(self.lane_change_timer, 2))
           self.lane_change_timer = 0.0
@@ -333,6 +349,20 @@ class DesireHelper:
         route = self.route_turn.update(carstate, gps, v_ego, changing, plan_xy=plan_xy)
       except Exception:
         route = None  # Canopy: a route_turn fault never takes the frame down; the model drives on without the lean
+    if self.closure is not None:
+      # Canopy closure move: after route_turn, so it reads this frame's place on the route. Once it has moved the
+      # car off a closed lane, no Canopy lean goes back toward that side until the closure is passed.
+      try:
+        changing = None
+        if self.lane_change_state in (LaneChangeState.laneChangeStarting, LaneChangeState.laneChangeFinishing):
+          changing = "left" if self.lane_change_direction == LaneChangeDirection.left else "right"
+        self.lane_pos.observe(edges, far)
+        self.closure.update(carstate, lateral_active, v_ego, self.route_turn, self.lane_pos, changing,
+                            auto_min=self.lane_change_auto_min)
+        if self.closure.veto_side is not None and route == ("keepLeft" if self.closure.veto_side == "left" else "keepRight"):
+          route = None
+      except Exception:
+        pass
     if self.lane_turn_direction != TurnDirection.none:
       self.desire = TURN_DESIRES[self.lane_turn_direction]
     else:

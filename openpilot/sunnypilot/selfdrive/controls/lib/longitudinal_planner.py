@@ -19,6 +19,7 @@ from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP
 from openpilot.sunnypilot.models.helpers import get_active_bundle
 from openpilot.sunnypilot.canopy.move_over import MoveOver
 from openpilot.sunnypilot.canopy.lane_drop import LaneDrop
+from openpilot.sunnypilot.canopy.closure_move import PromptReader as ClosurePrompts
 from openpilot.sunnypilot.canopy.red_light import RedLight
 from openpilot.sunnypilot.canopy.parking import Parking
 from openpilot.sunnypilot.canopy.auto_resume import AutoResumeShadow
@@ -42,6 +43,7 @@ class LongitudinalPlannerSP:
     self.e2e_alerts_helper = E2EAlertsHelper()
     self.move_over = MoveOver()
     self.lane_drop = LaneDrop()
+    self.closure_prompts = ClosurePrompts()
     self.lane_hold = LaneHold()
     self.red_light = RedLight()
     self.parking = Parking()
@@ -87,6 +89,16 @@ class LongitudinalPlannerSP:
                            else custom.OnroadEventSP.EventName.canopyLaneDrop)
     except Exception:  # a prompt must never take the planner down
       cloudlog.exception("canopy lane prompts failed")
+
+    # Canopy: a lane closed ahead on the route (closure_move in modeld decides; this plays its prompt once)
+    try:
+      kind = self.closure_prompts.poll()
+      if kind is not None:
+        self.events_sp.add({"left": custom.OnroadEventSP.EventName.canopyClosureLeft,
+                            "right": custom.OnroadEventSP.EventName.canopyClosureRight}.get(
+                            kind, custom.OnroadEventSP.EventName.canopyClosureTakeOver))
+    except Exception:
+      cloudlog.exception("canopy closure prompt failed")
 
     # Canopy: hold-to-merge toward the route's exit lane, and a chime when a lane change is done but
     # the blinker is still on

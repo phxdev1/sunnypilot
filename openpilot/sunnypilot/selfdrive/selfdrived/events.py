@@ -259,6 +259,30 @@ EVENTS_SP: dict[int, dict[str, Alert | AlertCallbackType]] = {
       Priority.LOW, VisualAlert.none, AudibleAlertSP.canopyLaneDrop, 4.),
   },
 
+  EventNameSP.canopyClosureLeft: {
+    ET.PERMANENT: Alert(
+      "Right lane closed ahead",
+      "Tap the left blinker and Canopy moves over",
+      AlertStatus.userPrompt, AlertSize.mid,
+      Priority.LOW, VisualAlert.none, AudibleAlertSP.canopyLaneDrop, 4.),
+  },
+
+  EventNameSP.canopyClosureRight: {
+    ET.PERMANENT: Alert(
+      "Left lane closed ahead",
+      "Tap the right blinker and Canopy moves over",
+      AlertStatus.userPrompt, AlertSize.mid,
+      Priority.LOW, VisualAlert.none, AudibleAlertSP.canopyLaneDrop, 4.),
+  },
+
+  EventNameSP.canopyClosureTakeOver: {
+    ET.PERMANENT: Alert(
+      "Lane closed ahead",
+      "Your move: Canopy won't change lanes for this one",
+      AlertStatus.userPrompt, AlertSize.mid,
+      Priority.LOW, VisualAlert.none, AudibleAlertSP.canopyLaneDrop, 4.),
+  },
+
   EventNameSP.canopyLaneExit: {
     ET.PERMANENT: Alert(
       "Right lane exits ahead",

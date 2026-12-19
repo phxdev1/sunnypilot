@@ -469,6 +469,10 @@ def main(demo=False):
         edges = (abs(mv2.roadEdges[0].y[0]), abs(mv2.roadEdges[1].y[0]), mv2.roadEdgeStds[0], mv2.roadEdgeStds[1])
       except Exception:
         edges = None
+      try:
+        far = (mv2.laneLineProbs[0], mv2.laneLineProbs[3])  # Canopy closure move: the far lane lines
+      except Exception:
+        far = None
       gps = None
       if sm.seen['gpsLocationSP']:
         g = sm['gpsLocationSP']
@@ -488,7 +492,7 @@ def main(demo=False):
       _dh_t0 = time.monotonic()
       DH.update(sm['carState'], sm['carControl'].latActive, lane_change_prob, left_edge, right_edge,
                 lane_info=lane_info, edges=edges, gps=gps, plan_xy=plan_xy,
-                yaw_rate=_yaw_rate)
+                yaw_rate=_yaw_rate, far=far)
       _dh_ms = (time.monotonic() - _dh_t0) * 1000.
       if _dh_ms > 15. and time.monotonic() - getattr(DH, "_slow_logged", 0.) > 5.:
         DH._slow_logged = time.monotonic()   # Canopy, Dec 9: the desire step (Canopy hooks) ran long; a slow loop drops frames
