@@ -15,7 +15,8 @@ that blinker. Canopy disengaging or slowing out of the band ends the pause quiet
 A change he starts himself with a nudge is not delayed (he chose it); it gets the chime only.
 
 The Leaf's 3-flash tap goes dark on its own TAP_S after blinker-on. A blinker that goes dark at a tap's length is his
-tap, so the pause carries on; dark well before that, or after he had held it longer, is him turning it off.
+tap, so the pause carries on, and so does a shorter flick (Mark, Dec 19: keep quick taps); only dark after he had held it
+longer than a tap is him turning it off.
 
 Timing (Dec 19, 58 Canopy changes at 50+ mph, /opt/leaf-sp/lc-announce/timing/): today the change starts 0.2 s after
 blinker-on, the car starts moving over 1.2 s after (p10 0.8, p90 1.7) and crosses the line at 3.85 s. His own
@@ -129,7 +130,11 @@ class LaneChangeAnnounce:
       return None
     if self._dark:
       return None
-    if self.phase in ("pause", "blocked") and abs(self._lit_s - TAP_S) <= TAP_WINDOW_S:
+    # Dec 19 (Mark: "keep quick taps"): any blinker that goes dark no later than a full tap's length is a tap, short flicks
+    # included (5 of 63 replayed changes came from flicks of 0.8 s or less), and the change carries on. Only a blinker he
+    # held past a tap and then turned off cancels; the opposite blinker, steering against it, the brake and the Nav swipe
+    # still cancel at any time.
+    if self.phase in ("pause", "blocked") and self._lit_s <= TAP_S + TAP_WINDOW_S:
       self._dark = True
       self._event("tap", lit_s=round(self._lit_s, 2))
       return None

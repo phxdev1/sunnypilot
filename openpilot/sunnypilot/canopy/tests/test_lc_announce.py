@@ -106,7 +106,8 @@ def test_a_nudge_during_the_pause_goes_at_once(dh, logged):
   assert actions(logged) == ["announce", "go"] and dict(logged[1][1])["why"] == "nudge"
 
 
-@pytest.mark.parametrize("how", ["blinker_off", "opposite_blinker", "torque_against", "brake", "nav_swipe", "hazards"])
+# blinker_off after a held blinker: test_a_held_blinker_turned_off_is_a_cancel (a quick flick now carries)
+@pytest.mark.parametrize("how", ["opposite_blinker", "torque_against", "brake", "nav_swipe", "hazards"])
 def test_each_cancel_says_staying_in_lane_and_nothing_moves(dh, logged, how):
   LCS = dh.L.LaneChangeState
   run(dh, cs("left"), 0.8)
@@ -174,9 +175,20 @@ def test_his_tap_going_dark_does_not_cancel(dh, logged):
   assert dh.lane_change_direction == dh.L.LaneChangeDirection.left
 
 
-def test_blinker_off_well_before_a_tap_ends_is_a_cancel(dh, logged):
+def test_a_quick_flick_still_changes_lanes(dh, logged):
+  """Mark, Dec 19: keep quick taps. A 0.6 s flick carries the change through the pause."""
   LCS = dh.L.LaneChangeState
   states = run(dh, cs("left"), 0.6) + run(dh, cs(None), 3.)
+  assert first_start(states, LCS) is not None
+  assert "cancel" not in actions(logged)
+  assert dh.lane_change_direction == dh.L.LaneChangeDirection.left
+
+
+def test_a_held_blinker_turned_off_is_a_cancel(dh, logged):
+  """Held past a tap's length, then off: that is him calling it off."""
+  LCS = dh.L.LaneChangeState
+  dh.lc_announce.pause_s = TAP_S + 1.5                  # keep the pause open past the held blinker
+  states = run(dh, cs("left"), TAP_S + 1.0) + run(dh, cs(None), 3.)
   assert LCS.laneChangeStarting not in states
   assert [dict(ctx)["why"] for a, ctx in logged if a == "cancel"] == ["blinker_off"]
 
