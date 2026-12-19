@@ -3,6 +3,11 @@ import math
 from openpilot.cereal import log
 from openpilot.selfdrive.controls.lib.latcontrol import LatControl
 
+try:
+  from openpilot.sunnypilot.canopy import steer_ratio
+except Exception:
+  steer_ratio = None
+
 # TODO This is speed dependent
 STEER_ANGLE_SATURATION_THRESHOLD = 2.5  # Degrees
 
@@ -12,6 +17,8 @@ class LatControlAngle(LatControl):
     super().__init__(CP, CP_SP, CI, dt)
     self.sat_check_min_speed = 5.
     self.use_steer_limited_by_safety = CP.brand in ("tesla", "hyundai")
+    # Canopy: the Leaf's measured ratio past 20 deg of wheel, on signalled turns (canopy/steer_ratio.py)
+    self.leaf_rack = steer_ratio.Rack() if steer_ratio is not None and steer_ratio.enabled(CP.brand) else None
 
   def update(self, active, CS, VM, params, steer_limited_by_safety, desired_curvature, calibrated_pose, curvature_limited, lat_delay):
     angle_log = log.ControlsState.LateralAngleState.new_message()
@@ -19,9 +26,13 @@ class LatControlAngle(LatControl):
     if not active:
       angle_log.active = False
       angle_steers_des = float(CS.steeringAngleDeg)
+      if self.leaf_rack is not None:
+        self.leaf_rack.reset()
     else:
       angle_log.active = True
       angle_steers_des = math.degrees(VM.get_steer_from_curvature(-desired_curvature, CS.vEgo, params.roll))
+      if self.leaf_rack is not None:
+        angle_steers_des = self.leaf_rack.update(angle_steers_des, CS.leftBlinker or CS.rightBlinker)
       angle_steers_des += params.angleOffsetDeg
 
     if self.use_steer_limited_by_safety:
