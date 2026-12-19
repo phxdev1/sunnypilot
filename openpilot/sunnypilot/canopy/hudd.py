@@ -100,6 +100,7 @@ from openpilot.sunnypilot.canopy import bus as canopy_bus
 from openpilot.sunnypilot.canopy import cars as cars_map
 from openpilot.sunnypilot.canopy import green_wave
 from openpilot.sunnypilot.canopy import heads as canopy_heads
+from openpilot.sunnypilot.canopy import hotspot_prefer
 from openpilot.sunnypilot.canopy import keepalive
 from openpilot.sunnypilot.canopy import leadkind
 from openpilot.sunnypilot.canopy import lookahead_local
@@ -215,6 +216,7 @@ REAR_LOG_S = 1.0
 REAR_FRESH_S = 1.0   # older than this and /hud says null: the radar or the thread went quiet
 _rear = {"obj": None, "snap": None, "t": 0.0, "n": 0, "err": None, "bus_t": 0.0, "log_t": 0.0}
 _LIGHT = {"on": False, "err": None, "reads": 0, "state": None, "lamp": None}
+_hotspot = hotspot_prefer.HotspotPrefer(onroad=lambda: onroad_now())   # Dec 19: wlan0 onto the phone hotspot onroad
 
 _params_cache = {"mtime": None, "data": None}
 
@@ -1410,6 +1412,7 @@ class H(BaseHTTPRequestHandler):
                          "pump_n": _pump["n"], "pump_err": _pump["err"],
                          "lookahead_n": _la["n"], "rear_n": _rear["n"], "rear_err": _rear["err"],
                          "light_on": _LIGHT["on"], "light_reads": _LIGHT["reads"], "light_err": _LIGHT["err"],
+                         "hotspot": _hotspot.state,
                          "off": os.path.exists(OFF_FLAG)}).encode()
       self.send_response(200)
       self.send_header("Content-Type", "application/json")
@@ -1432,6 +1435,7 @@ def main():
   threading.Thread(target=rear_loop, daemon=True, name="canopy-rear").start()
   start_light_probe()  # the colour read: wide camera in, signal_color event out
   locallink.start_beacon(PORT, _tok())   # Dec 2: the head unit finds hudd on the hotspot
+  threading.Thread(target=hotspot_prefer.loop, args=(_hotspot,), daemon=True, name="canopy-hotspot").start()
   from openpilot.sunnypilot.canopy import udpvideo   # Dec 4: the same live video over UDP (low latency; GET /video stays the fallback)
   threading.Thread(target=udpvideo.serve, args=(_live_video(), _tok(), lambda: False),
                    kwargs={"paused": lambda: os.path.exists(OFF_FLAG) or os.path.exists(PARKCAM_OFF)},
