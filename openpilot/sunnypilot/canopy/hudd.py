@@ -55,7 +55,14 @@ the tailnet and nowhere else (not from the LTE side, not from home Wi-Fi).
   /events also carries {"type": "cue", "slot", "sound": "custom"|"stock"|"silent", "played", "mph",
                "text", "lead_m"} each time a Canopy prompt fires, so Zia can speak only when the
                comma stayed silent and keep quiet right after a cue that already played.
-  /hud "lead" also carries "kind" (sedan, hatchback, suv, pickup, van, semi, motorcycle, bus, unknown),
+  /hud "rear" (Dec 19): the cars the two rear corner radars track (canopy/rear_radar.py), null while the radar is silent,
+               else {"tracks": [{"id", "side": "left"|"right"|"behind"|"ahead", "x", "y" (m, y + = left), "ft" (signed, + = ahead),
+               "closing_mph" (+ = gap shrinking), "rel_mph", "lat_mph", "zone", "radar", "q"}], "blind_spot": {"left", "right"},
+               "age_s"}, nearest first, at most 8. GET /rear answers {"rear": ...} and the bus carries it (topic "rear",
+               key "around") at most 2/s. Display and logging only: the live blind spot still comes from leaf_bsm.py
+               in card, and nothing that steers or changes lanes reads this. /data/canopy/rear_off stops it.
+
+/hud "lead" also carries "kind" (sedan, hatchback, suv, pickup, van, semi, motorcycle, bus, unknown),
                "kind_conf", "make", "model", "color" (null under the 0.8 bar) and "plate" (null unless read),
                from canopy/leadkind.py: one look-up per new lead track, only while a client is connected.
                The plate is for the live screen only: it is never on /events, never logged, and dropped when
@@ -102,6 +109,7 @@ from openpilot.sunnypilot.canopy import settings_api
 from openpilot.sunnypilot.canopy import signal_read
 from openpilot.sunnypilot.canopy import sounds as canopy_sounds
 from openpilot.sunnypilot.canopy import params_file
+from openpilot.sunnypilot.canopy import rear_radar
 from openpilot.sunnypilot.canopy import turn_path
 from openpilot.sunnypilot.canopy import turn_phase
 
@@ -195,6 +203,14 @@ _wave = {"last": None, "t": 0.0}
 SIGNAL_BUS_S = 3.0  # the read goes to the bus on every state change and at most this often
 CARS_HZ = 2.0       # the cars layer: often enough that they glide, rare enough to cost nothing on LTE
 _cars = {"t": 0.0}
+REAR_OFF = "/data/canopy/rear_off"
+REAR_LOG = "/data/canopy/rear_radar.jsonl"
+REAR_LOG_MAX = 10_000_000  # one rotation to .1: about a week of driving at a line a second
+REAR_HZ = 10.0       # tracks rebuilt this often from the 20 Hz radar frames
+REAR_BUS_HZ = 2.0
+REAR_LOG_S = 1.0
+REAR_FRESH_S = 1.0   # older than this and /hud says null: the radar or the thread went quiet
+_rear = {"obj": None, "snap": None, "t": 0.0, "n": 0, "err": None, "bus_t": 0.0, "log_t": 0.0}
 _LIGHT = {"on": False, "err": None, "reads": 0, "state": None, "lamp": None}
 
 _params_cache = {"mtime": None, "data": None}
@@ -314,6 +330,79 @@ def publish_cars(sm, now):
     canopy_bus.bus().publish("cars", {"cars": cars}, key="ahead")
   except Exception:
     pass  # display only
+
+
+def rear_frame(now=None):
+  """The latest rear tracks with their age, or None once they are older than REAR_FRESH_S."""
+  now = time.monotonic() if now is None else now
+  snap = _rear["snap"]
+  if snap is None or now - _rear["t"] > REAR_FRESH_S:
+    return None
+  return dict(snap, age_s=_r(now - _rear["t"], 2))
+
+
+def rear_step(frames, t_ns, now, mph=None, publish_bus=True):
+  """One pass: frames (addr, dat, bus) in, _rear["snap"] out at REAR_HZ, the bus at REAR_BUS_HZ and the log at
+  one line a second while a car is tracked. Display and logging only."""
+  if _rear["obj"] is None:
+    _rear["obj"] = rear_radar.RearTracks()
+  rt = _rear["obj"]
+  rt.update_many(t_ns, frames)
+  if now - _rear["t"] < 1.0 / REAR_HZ:
+    return None
+  snap = rt.snapshot(t_ns)
+  if not snap["tracks"] and all(v is None for v in snap["blind_spot"].values()):
+    return None  # no radar frames at all (offroad, or a car without the radars)
+  _rear["snap"], _rear["t"] = snap, now
+  _rear["n"] += 1
+  if publish_bus and now - _rear["bus_t"] >= 1.0 / REAR_BUS_HZ:
+    _rear["bus_t"] = now
+    try:
+      canopy_bus.bus().publish("rear", snap, key="around")
+    except Exception:
+      pass
+  if snap["tracks"] and now - _rear["log_t"] >= REAR_LOG_S:
+    _rear["log_t"] = now
+    rear_log(dict(snap, t=_r(time.time(), 2), mph=mph))
+  return snap
+
+
+def rear_log(rec, path=None):
+  path = path or REAR_LOG
+  try:
+    if os.path.exists(path) and os.path.getsize(path) > REAR_LOG_MAX:
+      os.replace(path, path + ".1")
+    with open(path, "a") as f:
+      f.write(json.dumps(rec, separators=(",", ":")) + "\n")
+  except OSError:
+    pass  # a full or read-only /data never stops the display
+
+
+def rear_loop(sleep=time.sleep):
+  """The rear radar frames off the car bus, for the screens. Its own thread and socket so the 100 Hz can stream
+  never waits on the display loop. Idle under hud_off or rear_off."""
+  keepalive.keep_alive(lambda: _rear_frames(sleep), sleep, _rear)
+
+
+def _rear_frames(sleep):
+  can = messaging.sub_sock("can", timeout=100)
+  cs = messaging.sub_sock("carState", conflate=True, timeout=0)
+  _rear["err"] = None
+  mph = None
+  while True:
+    if os.path.exists(OFF_FLAG) or os.path.exists(REAR_OFF):
+      _rear["snap"] = None
+      messaging.drain_sock_raw(can)
+      sleep(1.0)
+      continue
+    msgs = messaging.drain_sock_raw(can, wait_for_one=True)
+    c = messaging.recv_one_or_none(cs)
+    if c is not None:
+      mph = _r(c.carState.vEgo * MS_TO_MPH, 1)
+    for raw in msgs:
+      ev = messaging.log_from_bytes(raw)
+      frames = [(f.address, f.dat, f.src) for f in ev.can if f.address in rear_radar.ADDRS]
+      rear_step(frames, ev.logMonoTime, time.monotonic(), mph)
 
 
 def start_light_probe():
@@ -530,6 +619,7 @@ def build_frame(sm) -> dict:
     "alert": ss.alertText1 or None,
     "sound": int(ss.alertSound.raw),
     "nav_lanes": nav_lanes(),
+    "rear": rear_frame(),
   }
   lk = None
   try:
@@ -669,7 +759,7 @@ HUD_KEEP_S = 0.5   # and at least 2/s, under the car app's 1 s stale mark
 HUD_MOVE_M = 0.1   # path, lanes, edges or lead must move this much to count as changed
 _hud_sent = {"frame": None, "t": 0.0}
 _drive_sent = {"frame": None, "t": 0.0}  # the drive event on /events is thinned the same way
-_HUD_SKIP = {"t", "path", "lanes", "edges", "lead", "mph"}
+_HUD_SKIP = {"t", "path", "lanes", "edges", "lead", "mph", "rear"}
 
 
 def _moved(a, b, tol) -> bool:
@@ -697,8 +787,12 @@ def hud_due(sent: dict, cur: dict, now: float) -> bool:
     return True
   if pl and cl and any(pl.get(k) != cl.get(k) for k in ("kind", "make", "model", "color", "plate")):
     return True
+  if (prev.get("rear") is None) != (cur.get("rear") is None):
+    return True
   if now - sent["t"] < HUD_MIN_S:
     return False
+  if rear_radar.moved(prev.get("rear"), cur.get("rear")):
+    return True
   return (_moved(prev.get("mph"), cur.get("mph"), 0.5) or
           any(_moved(prev.get(k), cur.get(k), HUD_MOVE_M) for k in ("path", "lanes", "edges", "lead")))
 
@@ -1243,6 +1337,9 @@ class H(BaseHTTPRequestHandler):
       return self._json(200, {"lookahead": _la["view"],
                               "age_s": round(time.monotonic() - _la["t"], 1) if _la["view"] else None,
                               "n": _la["n"], "err": _la["err"], "off": os.path.exists(LA_OFF)})
+    if path == "/rear":
+      return self._json(200, {"rear": rear_frame(), "n": _rear["n"], "err": _rear["err"],
+                              "off": os.path.exists(REAR_OFF)})
     if path == "/heads":
       hs = canopy_heads.HeadSet()
       return self._json(200, {"ok": True, "base": hs.base_id,
@@ -1257,7 +1354,7 @@ class H(BaseHTTPRequestHandler):
       body = json.dumps({"ok": True, "hud_clients": len(_clients_hud), "event_clients": len(_clients_ev),
                          "frame_age_s": _r(time.monotonic() - _last["t"], 1) if _last["frame"] else None,
                          "pump_n": _pump["n"], "pump_err": _pump["err"],
-                         "lookahead_n": _la["n"],
+                         "lookahead_n": _la["n"], "rear_n": _rear["n"], "rear_err": _rear["err"],
                          "light_on": _LIGHT["on"], "light_reads": _LIGHT["reads"], "light_err": _LIGHT["err"],
                          "off": os.path.exists(OFF_FLAG)}).encode()
       self.send_response(200)
@@ -1278,6 +1375,7 @@ def main():
     pass
   threading.Thread(target=pump, daemon=True).start()
   threading.Thread(target=lookahead_loop, daemon=True).start()
+  threading.Thread(target=rear_loop, daemon=True, name="canopy-rear").start()
   start_light_probe()  # the colour read: wide camera in, signal_color event out
   locallink.start_beacon(PORT, _tok())   # Dec 2: the head unit finds hudd on the hotspot
   from openpilot.sunnypilot.canopy import udpvideo   # Dec 4: the same live video over UDP (low latency; GET /video stays the fallback)
