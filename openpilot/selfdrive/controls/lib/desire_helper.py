@@ -6,6 +6,7 @@ from openpilot.sunnypilot.selfdrive.controls.lib.auto_lane_change import AutoLan
 from openpilot.sunnypilot.selfdrive.controls.lib.lane_turn_desire import LaneTurnController
 from openpilot.sunnypilot.canopy.blinker_intent import BlinkerIntent
 from openpilot.sunnypilot.canopy import params_file
+from openpilot.sunnypilot.canopy.bsm_abort import BsmAbortWindow
 from openpilot.sunnypilot.canopy.route_turn import RouteTurn
 from openpilot.sunnypilot.canopy.turn_finish import TurnFinish
 from openpilot.sunnypilot.canopy.turn_geometry import TurnGeometry
@@ -33,9 +34,6 @@ LANE_CHANGE_ABORT_SPEED = 20 * CV.MPH_TO_MS
 TURN_ANGLE_DEG = 30.0
 LANE_CHANGE_TIME_MAX = 10.
 LANE_CHANGE_START_TIME = 0.5
-# Blind spot can cancel a started lane change only this early, while the car is still well inside
-# its own lane. Typical openpilot lane changes take ~4-6 s and cross the line around the midpoint.
-LANE_CHANGE_BSM_ABORT_TIME = 1.5
 # Canopy: a live intent change (no nudge) waits 1 s after blinker-on, giving him a beat to cancel a
 # flick of the stalk before the car commits to the change.
 INTENT_DELAY_FRAMES = int(1.5 / DT_MDL)
@@ -62,10 +60,11 @@ BLINKER_HOLD_FRAMES = int(0.5 / DT_MDL)  # Canopy: hold each side 0.5 s past its
 HOLD_FILE = "/dev/shm/canopy_hold"
 HOLD_READ_FRAMES = 5
 HOLD_SETTLE_TIME = 1.5
-# Canopy: Mark checks his right before he signals (Nov 25), so the right blind spot read warns but
-# never blocks or cancels a right change. The read is logged on every right change so the right side
-# of 0x3F0/0x3F1 keeps being learned. Left still blocks and cancels on the blind spot.
-RIGHT_BS_ADVISORY = True
+# Canopy blind spot (Mark, Dec 19, replacing the Nov 25 right-side advisory): a car in the blind spot on
+# the change side blocks the change on either side, and cancels it while the car is still clear of the line
+# (bsm_abort.py). A cancelled change waits in preLaneChange, still showing laneChangeBlocked, and does not
+# start again until the blinker is signalled afresh, so it never swings back and forth. While his hands
+# steer toward the change the blind spot never cancels it: the car is his.
 MAX_HOLD_CHANGES = 4
 
 
@@ -113,6 +112,9 @@ class DesireHelper:
     self._hold_read = 0
     self.hold_changes = 0    # lane changes made on this hold
     self._right_bs_seen = False  # Canopy: right blind spot read occupied at any point in this right change
+    self.bsm_window = BsmAbortWindow()
+    self._bsm_cancelled = False    # Canopy: the blind spot cancelled a change under this blinker; no restart on it
+    self._bsm_blocked = False      # Canopy: blocked this frame, for the log on the first blocked frame
     self._since_brake = NUDGE_NO_BRAKE_FRAMES  # Canopy: model frames since the brake was last pressed
     try:
       self.blinker_intent = BlinkerIntent()
@@ -200,6 +202,8 @@ class DesireHelper:
         self.lane_change_direction = self.get_lane_change_direction(carstate)
         self._intent_go = False
         self._intent_frames = 0
+        self._bsm_cancelled = False
+        self._bsm_blocked = False
         if self.blinker_intent is not None and nudge_band:
           try:
             side = "left" if carstate.leftBlinker else "right"
@@ -221,8 +225,11 @@ class DesireHelper:
                           (carstate.steeringTorque < 0 and self.lane_change_direction == LaneChangeDirection.right))
 
         blindspot_detected = ((carstate.leftBlindspot and self.lane_change_direction == LaneChangeDirection.left) or
-                              (carstate.rightBlindspot and self.lane_change_direction == LaneChangeDirection.right
-                               and not RIGHT_BS_ADVISORY))
+                              (carstate.rightBlindspot and self.lane_change_direction == LaneChangeDirection.right))
+        if blindspot_detected and not self._bsm_blocked:
+          cloudlog.event("canopy_bsm", phase="blocked", side="left" if self.lane_change_direction == LaneChangeDirection.left else "right",
+                         mph=round(v_ego * CV.MS_TO_MPH), nudge=bool(torque_applied))
+        self._bsm_blocked = bool(blindspot_detected)
 
         edge_detected = ((left_edge_detected and self.lane_change_direction == LaneChangeDirection.left) or
                          (right_edge_detected and self.lane_change_direction == LaneChangeDirection.right))
@@ -232,11 +239,8 @@ class DesireHelper:
 
         nudge_ok = torque_applied and abs(carstate.steeringAngleDeg) < NUDGE_MAX_ANGLE_DEG and \
                    self._since_brake >= NUDGE_NO_BRAKE_FRAMES and carstate.aEgo > NUDGE_MIN_ACCEL
-        # Canopy: an intent change has no nudge behind it, so the blind spot on the change side blocks it
-        # (the advisory rule is for his own signalled, nudged changes).
         self._intent_frames += 1
-        intent_bs = carstate.leftBlindspot if self.lane_change_direction == LaneChangeDirection.left else carstate.rightBlindspot
-        intent_ok = self._intent_go and not intent_bs and \
+        intent_ok = self._intent_go and not blindspot_detected and \
                     self._intent_frames >= INTENT_DELAY_FRAMES and \
                     self._since_brake >= NUDGE_NO_BRAKE_FRAMES and carstate.aEgo > NUDGE_MIN_ACCEL
         if not one_blinker or below_lane_change_speed:
@@ -246,9 +250,12 @@ class DesireHelper:
           self._intent_go = False
         elif nudge_band and not (nudge_ok or intent_ok):
           pass  # surface street: waits for his nudge; the blinker alone stays a turn
+        elif self._bsm_cancelled:
+          pass  # the blind spot cancelled one under this blinker: a fresh signal asks again
         elif (torque_applied or intent_ok or self.alc.auto_lane_change_allowed) and not self.alc.lane_change_blocked:
           self.lane_change_state = LaneChangeState.laneChangeStarting
           self.lane_change_timer = 0.0
+          self.bsm_window.reset()
           if self.lane_change_direction == LaneChangeDirection.right:
             self._right_bs_seen = bool(carstate.rightBlindspot)
             cloudlog.event("canopy_right_change", phase="start", bs_right=bool(carstate.rightBlindspot),
@@ -260,16 +267,17 @@ class DesireHelper:
 
         # Latched: once started, the signal going off does not cancel it, so a tap carries a full merge.
         # Cancel on driver torque against the change or the opposite signal (or hazards) at any point.
-        # A blind spot on that side cancels only in the first LANE_CHANGE_BSM_ABORT_TIME, before the car
-        # nears the line: after that the sensor is watching the lane beyond the target, so a car there
-        # must not pull us back across. lateral_active loss and LANE_CHANGE_TIME_MAX still cancel at the top.
+        # A blind spot on that side cancels only while the car is still clear of the line (bsm_abort.py) and
+        # his hands are not steering it over. lateral_active loss and LANE_CHANGE_TIME_MAX still cancel at the top.
         going_left = self.lane_change_direction == LaneChangeDirection.left
         opposite_blinker = carstate.rightBlinker if going_left else carstate.leftBlinker
         torque_against = carstate.steeringPressed and \
                          ((carstate.steeringTorque < 0) if going_left else (carstate.steeringTorque > 0))
-        blindspot_ahead = (carstate.leftBlindspot if going_left
-                           else (carstate.rightBlindspot and (self._intent_go or not RIGHT_BS_ADVISORY))) and \
-                          self.lane_change_timer < LANE_CHANGE_BSM_ABORT_TIME
+        hand_steer = carstate.steeringPressed and \
+                     ((carstate.steeringTorque > 0) if going_left else (carstate.steeringTorque < 0))
+        abortable = self.bsm_window.update(going_left, lane_info, self.lane_change_timer)
+        blindspot_ahead = (carstate.leftBlindspot if going_left else carstate.rightBlindspot) and \
+                          abortable and not hand_steer
         if not going_left and carstate.rightBlindspot:
           self._right_bs_seen = True
 
@@ -286,8 +294,16 @@ class DesireHelper:
           if not going_left:
             cloudlog.event("canopy_right_change", phase="cancel", bs_seen=self._right_bs_seen, opposite_blinker=bool(opposite_blinker),
                            torque_against=bool(torque_against), slowed=bool(slowed_to_turn), t=round(self.lane_change_timer, 2))
-          self.lane_change_state = LaneChangeState.off
-          self.lane_change_direction = LaneChangeDirection.none
+          if blindspot_ahead and not (opposite_blinker or torque_against or slowed_to_turn):
+            # Back to the lane, then wait under the blinker with the blocked warning; never restart on it
+            cloudlog.event("canopy_bsm", phase="cancel", side="left" if going_left else "right", t=round(self.lane_change_timer, 2),
+                           gap=self.bsm_window.last_gap)
+            self._bsm_cancelled = True
+            self._bsm_blocked = True
+            self.lane_change_state = LaneChangeState.preLaneChange
+          else:
+            self.lane_change_state = LaneChangeState.off
+            self.lane_change_direction = LaneChangeDirection.none
           self.lane_change_timer = 0.0
 
         elif lane_change_prob < 0.02 and self.lane_change_timer >= LANE_CHANGE_START_TIME:
