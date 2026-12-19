@@ -93,6 +93,7 @@ from openpilot.sunnypilot.canopy import heads as canopy_heads
 from openpilot.sunnypilot.canopy import keepalive
 from openpilot.sunnypilot.canopy import leadkind
 from openpilot.sunnypilot.canopy import lookahead_local
+from openpilot.sunnypilot.canopy import mark_line
 from openpilot.sunnypilot.canopy import parking as canopy_parking
 from openpilot.sunnypilot.canopy import parkcam
 from openpilot.sunnypilot.canopy import livevideo
@@ -102,6 +103,7 @@ from openpilot.sunnypilot.canopy import signal_read
 from openpilot.sunnypilot.canopy import sounds as canopy_sounds
 from openpilot.sunnypilot.canopy import params_file
 from openpilot.sunnypilot.canopy import turn_path
+from openpilot.sunnypilot.canopy import turn_phase
 
 PORT = int(os.environ.get("CANOPY_HUD_PORT", "8870"))
 OFF_FLAG = "/data/canopy/hud_off"
@@ -779,6 +781,20 @@ def lookahead_loop(sleep=time.sleep, sm=None, la=None, onroad=None):
     sleep(LA_EVERY_S)
 
 
+_mark_line = mark_line.MarkLineShadow(drive_fn=leadkind.route_name)
+
+
+def _mark_line_step(sm):
+  """Mark's median line next to Canopy's command at junctions he has turned by hand 3+ times. Logged only, it never
+  steers (canopy/mark_line.py)."""
+  g = sm[_GPS] if sm.recv_frame[_GPS] > 0 and sm[_GPS].hasFix else None
+  cs, cc = sm["carState"], sm["carControl"]
+  rec, _ = turn_phase.read()
+  side = int(rec["side"]) if rec else (1 if cs.leftBlinker else -1 if cs.rightBlinker else 0)
+  _mark_line.step(None if g is None else (g.latitude, g.longitude, g.bearingDeg), cs.vEgo, cc.latActive,
+                  cc.actuators.steeringAngleDeg, cs.steeringAngleDeg, cs.steeringPressed, side)
+
+
 def pump(sleep=time.sleep):
   """Builds its own SubMaster and turns frames into the hud, signal and cars events. Display only: an exception, a renamed service included, is kept
   in _pump["err"] (shown by /health as pump_err) and the loop retries with a fresh subscription after a short sleep, so the stream cannot end for
@@ -815,6 +831,10 @@ def _pump_frames():
     if now < next_t:
       continue
     next_t = now + 1.0 / HZ
+    try:
+      _mark_line_step(sm)
+    except Exception:
+      pass  # a shadow log: never stops the stream
     if os.path.exists(OFF_FLAG):
       prev = None
       continue
