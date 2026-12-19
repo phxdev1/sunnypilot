@@ -64,6 +64,9 @@ class LiveStreamVideoStreamTrack(TiciVideoStreamTrack):
       self._seen_keyframe = False
 
   def request_keyframe(self) -> None:
+    # Dec 19 canopy: encoderd reads this param before every frame and never clears it, and recv() clears it only
+    # while waiting for a first keyframe: a PLI after that left it set and every later frame was an IDR.
+    self._seen_keyframe = False
     self.params.put("LivestreamRequestKeyframe", True, block=False)
 
   def _build_frame_data(self, msg) -> bytes:

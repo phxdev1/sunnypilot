@@ -18,13 +18,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 from typing import Any
 
-from openpilot.system.webrtc.helpers import StreamRequestBody
+from openpilot.system.webrtc.helpers import StreamRequestBody, session_timeout_s
 from openpilot.system.webrtc.schema import generate_field
 from openpilot.common.params import Params
 from openpilot.common.swaglog import cloudlog
 from openpilot.cereal import messaging, log
-
-SESSION_TIMEOUT_SECONDS = 300
 
 
 # ice candidate parser for logging
@@ -233,7 +231,9 @@ class StreamSession:
 
     self.identifier = str(uuid.uuid4())
     self.params = Params()
-    builder = WebRTCAnswerBuilder(body.sdp, bind_address=_default_route_ip())
+    # Dec 19 canopy: a hotspot caller names the address it reached the comma on; the default route may be LTE
+    builder = WebRTCAnswerBuilder(body.sdp, bind_address=body.bind_address or _default_route_ip())
+    self.timeout_s = session_timeout_s(body.timeout_s)
 
     self.enabled = body.enabled
     self.video_tracks = []
@@ -321,9 +321,9 @@ class StreamSession:
 
   async def run_normal_session(self):
     try:
-      await asyncio.wait_for(self.stream.wait_for_disconnection(), timeout=SESSION_TIMEOUT_SECONDS)
+      await asyncio.wait_for(self.stream.wait_for_disconnection(), timeout=self.timeout_s)
     except TimeoutError:
-      self.logger.warning("Stream session (%s) timed out after %d s", self.identifier, SESSION_TIMEOUT_SECONDS)
+      self.logger.warning("Stream session (%s) timed out after %d s", self.identifier, self.timeout_s)
       try:
         self.stream.get_messaging_channel().send(json.dumps({"type": "disconnect", "data": "Session timed out"}))
       except Exception:

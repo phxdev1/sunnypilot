@@ -22,6 +22,7 @@ LAG_FRAMES = 8               # Dec 4: behind by more than this (400 ms): skip to
 IDLE_S = 20.0                # the encoder stays on this long after the last reader
 BITRATE = 2_000_000          # Dec 4: HEVC with a long GOP (Dec 2 was H.264, 3 Mbit/s); the UDP sender adapts it from the head unit's reports
 MAGIC = b"CVF1"
+WEBRTC_HOLD_S = 30.0         # Dec 19: a WebRTC viewer (Nav, canopy/webrtc_proxy.py) counts as watching this long after its last keepalive
 
 
 def wall_us(eof_ns, boot_now=None, wall_now=None):
@@ -113,6 +114,7 @@ class LiveVideo:
     self.closed = False        # Dec 7: set by shutdown(); start() is a no-op from then on
     self.frames = 0
     self.err = None
+    self._webrtc_t = None      # Dec 19: clock time of the last WebRTC viewer keepalive
 
   def _p(self):
     if self._params is None:
@@ -130,9 +132,22 @@ class LiveVideo:
     except Exception:
       pass
 
+  def webrtc_viewer(self):
+    """Dec 19: a WebRTC viewer (H.264 only) is watching; want_hevc() leaves the codec alone for WEBRTC_HOLD_S."""
+    self._webrtc_t = self._clock()
+
+  def webrtc_active(self):
+    return self._webrtc_t is not None and self._clock() - self._webrtc_t <= WEBRTC_HOLD_S
+
+  def running(self):
+    return self._thread is not None
+
   def want_hevc(self):
     """Dec 4: a head unit that decodes HEVC is watching: the live encoder uses HEVC from its next start (encoderd reads
-    LivestreamCodec when it opens the encoder, at the start of a drive), so the change never cuts a stream in half."""
+    LivestreamCodec when it opens the encoder, at the start of a drive), so the change never cuts a stream in half.
+    Dec 19: a no-op while a WebRTC viewer is active: webrtcd sends H.264 only."""
+    if self.webrtc_active():
+      return
     try:
       p = self._p()
       if p.get("LivestreamCodec") != "hevc":   # a STRING param comes back as str

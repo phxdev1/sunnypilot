@@ -1220,6 +1220,29 @@ class H(BaseHTTPRequestHandler):
     except (BrokenPipeError, ConnectionResetError, OSError):
       pass  # the reader left
 
+  def _webrtc(self, path):
+    """Dec 19: Nav's road view over WebRTC on the hotspot (canopy/webrtc_proxy.py). POST /webrtc forwards the phone's
+    offer to webrtcd bound to the address the phone reached us on; POST /webrtc/keep every 5 s keeps the encoder on.
+    The same off flags as /video."""
+    from openpilot.sunnypilot.canopy import webrtc_proxy
+    addr = (getattr(self, "client_address", None) or ("127.0.0.1", 0))[0]
+    off = os.path.exists(OFF_FLAG) or os.path.exists(PARKCAM_OFF)
+    try:
+      n = int(self.headers.get("Content-Length") or 0)
+      if n > webrtc_proxy.MAX_BODY:
+        return self._json(413, {"ok": False, "error": "too big"})
+      raw = self.rfile.read(n) if n else b""
+    except (ValueError, OSError) as e:
+      return self._json(400, {"ok": False, "error": str(e)[:120]})
+    try:
+      if path == "/webrtc/keep":
+        code, reply = webrtc_proxy.handle_keep(addr, _live_video(), off)
+      else:
+        code, reply = webrtc_proxy.handle_offer(addr, self.connection.getsockname(), raw, _params, _live_video(), off)
+    except Exception as e:
+      code, reply = 500, {"ok": False, "error": type(e).__name__}
+    return self._json(code, reply)
+
   def _frame(self):
     """One frame, for a caller that wants a picture and not a stream (GET /frame).
 
@@ -1249,6 +1272,8 @@ class H(BaseHTTPRequestHandler):
     if not _gate(self):
       return
     path = self.path.split("?")[0]
+    if path in ("/webrtc", "/webrtc/keep"):
+      return self._webrtc(path)
     if path == "/settings":
       # the head unit's Comma switches (canopy/settings_api.py): steering settings only while parked
       try:
