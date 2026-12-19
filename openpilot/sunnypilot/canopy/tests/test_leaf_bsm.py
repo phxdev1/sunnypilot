@@ -11,7 +11,7 @@ def feed(bs, t_ms, f0, f3):
 
 def test_sides_are_settled_and_read_per_side():
   assert b.PER_SIDE is True
-  assert (b.RIGHT_ADDR, b.LEFT_ADDR) == (0x3F0, 0x3F3)
+  assert (b.LEFT_ADDR, b.RIGHT_ADDR) == (0x3F0, 0x3F3)  # sensor-audit 7: road edges
 
 
 def test_each_radar_occupies_only_its_own_side():

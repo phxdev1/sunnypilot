@@ -2,7 +2,7 @@
 
 Two rear corner radars, each with its own 20 Hz status frame (decoded from 54 of Mark's
 drives, Dec 7):
-    0x3F0 = RIGHT radar,  0x3F3 = LEFT radar.
+    0x3F0 = LEFT radar,  0x3F3 = RIGHT radar (Dec 19, road edges; the Dec 7 blinker read below had them swapped).
 Same byte0 layout on each frame:
     bit0      = warning (object in the blind zone, actively alerting)
     bits 2,3  = object present (set together; also set just before / without the warn bit)
@@ -21,8 +21,7 @@ t=1644) the bit cleared 0.25 s before a right change began while the car was sti
 and Mark had to pull back. The mirror lamp outlasts the bus bit, so the read does too.
 Unknown (stale, or no frame seen yet) counts as occupied, fail-safe.
 """
-RIGHT_ADDR = 0x3F0
-LEFT_ADDR = 0x3F3
+LEFT_ADDR, RIGHT_ADDR = 0x3F0, 0x3F3  # Dec 19: road edges settle it, a curb on the left silences 0x3F0 (sensor-audit 7)
 OBJ_MASK = 0x0D  # bit0 warn | bits 2,3 present
 STALE_NS = 300_000_000  # six missed 20 Hz frames
 HOLD_NS = 1_500_000_000  # keep a side occupied this long after its bit clears
