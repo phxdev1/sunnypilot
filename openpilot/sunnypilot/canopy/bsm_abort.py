@@ -13,11 +13,23 @@ Past the line the side radar is watching the lane beyond the target, so a car th
 Recorded drives (504 changes, Dec 19): the target line starts ~1.7 m away and the model relabels it at a gap of
 0.7 to 1.1 m, about 3 s in."""
 
+# Dec 19 (Mark): the rear radar object decode (sensor-audit.md section 6) says 0x3F0/0x3F3 may be swapped
+# (0x3F0 left, 0x3F3 right), against the status-bit read. Until a parked capture settles the sides, a car in
+# EITHER blind spot blocks a lane change and cancels one in its first part, whichever way the change goes.
+BSM_EITHER_SIDE = True
+
 LINE_GAP_M = 0.9
 RELABEL_JUMP_M = 1.0
 LINE_PROB_MIN = 0.3
 NO_LINE_S = 1.5
 CAP_S = 3.0
+
+
+def side_occupied(going_left: bool, left_bs: bool, right_bs: bool) -> bool:
+  """The blind spot that counts for a change toward going_left's side (both sides while BSM_EITHER_SIDE)."""
+  if BSM_EITHER_SIDE:
+    return bool(left_bs or right_bs)
+  return bool(left_bs if going_left else right_bs)
 
 
 class BsmAbortWindow:

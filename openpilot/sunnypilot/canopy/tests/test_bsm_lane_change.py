@@ -64,9 +64,11 @@ def test_no_start_toward_an_occupied_side_even_with_a_nudge(dh, side):
   states = [step(dh, cs(side, **bs, **nudge(side))) for _ in range(40)]
   assert LCS.laneChangeStarting not in states
   assert states[-1] == LCS.preLaneChange
-  # the far side's blind spot does not block
-  dh2_states = [step(dh, cs(side, bs_left=side != "left", bs_right=side != "right", **nudge(side))) for _ in range(5)]
-  assert LCS.laneChangeStarting in dh2_states
+  # Dec 19: sides may be swapped (sensor-audit 6), so the far side's blind spot blocks too
+  far = [step(dh, cs(side, bs_left=side != "left", bs_right=side != "right", **nudge(side))) for _ in range(20)]
+  assert LCS.laneChangeStarting not in far
+  # and with both sides clear it goes
+  assert LCS.laneChangeStarting in [step(dh, cs(side, **nudge(side))) for _ in range(5)]
 
 
 @pytest.mark.parametrize("side", ["left", "right"])
@@ -140,3 +142,18 @@ def test_window_falls_back_to_time_without_a_line():
   assert not w.update(True, lane("left", 1.5), CAP_S)
   w.reset()
   assert w.update(True, None, 0.0)
+
+
+@pytest.mark.parametrize("side", ["left", "right"])
+def test_a_car_on_the_far_side_before_the_line_also_cancels(dh, side):
+  LCS = dh.L.LaneChangeState
+  assert start(dh, side) == LCS.laneChangeStarting
+  far = dict(bs_left=side != "left", bs_right=side != "right")
+  states = [step(dh, cs(side, **far), lane_info=lane(side, 1.6)) for _ in range(3)]
+  assert states[-1] != LCS.laneChangeStarting
+
+
+def test_side_occupied_either_side():
+  from openpilot.sunnypilot.canopy.bsm_abort import side_occupied
+  assert side_occupied(True, False, True) and side_occupied(False, True, False)
+  assert not side_occupied(True, False, False)

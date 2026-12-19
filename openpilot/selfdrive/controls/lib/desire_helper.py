@@ -6,7 +6,7 @@ from openpilot.sunnypilot.selfdrive.controls.lib.auto_lane_change import AutoLan
 from openpilot.sunnypilot.selfdrive.controls.lib.lane_turn_desire import LaneTurnController
 from openpilot.sunnypilot.canopy.blinker_intent import BlinkerIntent
 from openpilot.sunnypilot.canopy import params_file
-from openpilot.sunnypilot.canopy.bsm_abort import BsmAbortWindow
+from openpilot.sunnypilot.canopy.bsm_abort import BsmAbortWindow, side_occupied
 from openpilot.sunnypilot.canopy.route_turn import RouteTurn
 from openpilot.sunnypilot.canopy.turn_finish import TurnFinish
 from openpilot.sunnypilot.canopy.turn_geometry import TurnGeometry
@@ -224,8 +224,9 @@ class DesireHelper:
                          ((carstate.steeringTorque > 0 and self.lane_change_direction == LaneChangeDirection.left) or
                           (carstate.steeringTorque < 0 and self.lane_change_direction == LaneChangeDirection.right))
 
-        blindspot_detected = ((carstate.leftBlindspot and self.lane_change_direction == LaneChangeDirection.left) or
-                              (carstate.rightBlindspot and self.lane_change_direction == LaneChangeDirection.right))
+        blindspot_detected = self.lane_change_direction != LaneChangeDirection.none and \
+                             side_occupied(self.lane_change_direction == LaneChangeDirection.left,
+                                           carstate.leftBlindspot, carstate.rightBlindspot)
         if blindspot_detected and not self._bsm_blocked:
           cloudlog.event("canopy_bsm", phase="blocked", side="left" if self.lane_change_direction == LaneChangeDirection.left else "right",
                          mph=round(v_ego * CV.MS_TO_MPH), nudge=bool(torque_applied))
@@ -276,7 +277,7 @@ class DesireHelper:
         hand_steer = carstate.steeringPressed and \
                      ((carstate.steeringTorque > 0) if going_left else (carstate.steeringTorque < 0))
         abortable = self.bsm_window.update(going_left, lane_info, self.lane_change_timer)
-        blindspot_ahead = (carstate.leftBlindspot if going_left else carstate.rightBlindspot) and \
+        blindspot_ahead = side_occupied(going_left, carstate.leftBlindspot, carstate.rightBlindspot) and \
                           abortable and not hand_steer
         if not going_left and carstate.rightBlindspot:
           self._right_bs_seen = True
