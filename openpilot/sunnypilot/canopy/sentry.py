@@ -1,9 +1,11 @@
-"""Canopy Sentry, log-only phase (Dec 7, Mark).
+"""Canopy Sentry (Dec 7, Mark; clips Dec 21).
 
 While the car is off and parked more than AWAY_M from home, the wide road camera watches for motion at WATCH_FPS. A
 motion trigger sends three small frames to Forge (https://forge.mpvt.io/canopy/sentry/event), where a person and vehicle
-detector decides whether something is really there. This phase records nothing for the head unit and keeps no clip: it
-measures false triggers, confirmations and the real 12 V cost before clips and the parked-review popup are built.
+detector decides whether something is really there, and opens a clip from the encoder ring (sentry_clip.py) that Forge's
+answer keeps or drops. Kept clips go to Forge's /clip, which summarizes them and alerts Mark's phone. An accelerometer
+jolt is a second trigger and always records, cabin camera included. The log-only week (Dec 9 to 14) tuned Forge's
+confirm; its shots and log stay on Forge.
 
 The 12 V. Mark: the Leaf reads 14.1 V with the climate on (the DC-DC charges the 12 V), and the phone already runs the
 climate through Home Assistant's "Vehicle: Climate On". Below TOPUP_V, parked away, Sentry asks Forge to run it, then
@@ -27,6 +29,8 @@ import time
 import urllib.request
 
 import numpy as np
+
+from openpilot.sunnypilot.canopy import sentry_clip as sc
 
 AWAY_M = 150                 # parked farther than this from home: Sentry may watch
 ARM_DELAY_S = 120            # after the car turns off, so walking away from it is not an event
@@ -192,12 +196,37 @@ def _post(path, body, timeout=20):
     return json.loads(r.read() or b"{}")
 
 
-def _send_event(shots, meta):
+def _send_event(shots, meta, on_verdict=None):
   try:
     res = _post("/event", {**meta, "jpegs": [base64.b64encode(j).decode() for j in shots]})
     _log("verdict", id=meta["id"], verdict=res.get("verdict"), detail=res.get("detail"))
+    if on_verdict:
+      on_verdict(meta["id"], res.get("verdict"))
   except Exception as e:
     _log("event_failed", id=meta["id"], error=type(e).__name__)
+
+
+DISARMS = ("driving", "home", "off", "low_12v", "no_fix")
+
+
+def _send_state(reason, v):
+  """Every disarm reason (and arming) goes to Forge's log too, so a quiet night can be told from a dead Sentry."""
+  try:
+    _post("/state", {"reason": reason, "v": v}, timeout=15)
+  except Exception:
+    pass
+
+
+def _shipper():
+  """Clips in the outbox go to Forge whenever it is reachable: parked on LTE, or later on the home Wi-Fi."""
+  post = sc.http_post(FORGE + "/clip", _token, USER_AGENT)
+  while True:
+    try:
+      sc.prune()
+      sc.ship(post, log=_log)
+    except Exception as e:
+      _log("shipper_failed", error=type(e).__name__)
+    time.sleep(sc.RETRY_S)
 
 
 def _send_topup(meta):
@@ -253,7 +282,7 @@ def _set_watch(on):
 
 
 class Watcher:
-  """The camera side: small frames for motion, three shots on a trigger. Only alive while Sentry watches."""
+  """The camera side: small frames for motion, three shots and a clip on a trigger. Only alive while Sentry watches."""
 
   def __init__(self):
     from msgq.visionipc import VisionIpcClient
@@ -262,6 +291,12 @@ class Watcher:
     self._c = VisionIpcClient("camerad", parkcam.stream_of("cameraWideRoad"), True)
     self.motion = Motion()
     self.next_at = 0.0
+    self.clips = sc.Clips(log=_log)
+    self.rec = sc.Recorder(self.clips)
+
+  def close(self, now):
+    self.clips.tick(now, watching=False)
+    self.rec.close()
 
   def _recv(self):
     try:
@@ -272,6 +307,12 @@ class Watcher:
       return None
 
   def step(self, now, where):
+    b = self.rec.take_bump()
+    if b is not None:
+      eid = "%d" % int(time.time() * 1000)
+      got = self.clips.trigger(eid, now, {"t": round(time.time(), 1), "where": where}, bump=True)
+      _log("bump", id=eid, clip=got)
+    self.clips.tick(now)
     if now < self.next_at:
       return
     self.next_at = now + 1.0 / WATCH_FPS
@@ -282,7 +323,14 @@ class Watcher:
     if y is None:
       return
     score, hit = self.motion.feed(y, now)
+    if score >= MOTION_FRAC:
+      self.clips.motion(now)
     if not hit:
+      return
+    eid = "%d" % int(time.time() * 1000)
+    got = self.clips.trigger(eid, now, {"t": round(time.time(), 1), "where": where, "score": round(score, 4)})
+    if got != "start":
+      _log("motion", id=eid, score=round(score, 4), clip=got)   # the open clip or the gap after it covers this one
       return
     shots = []
     for i in range(SHOTS):
@@ -292,10 +340,10 @@ class Watcher:
         shots.append(enc[0])
       if i < SHOTS - 1:
         time.sleep(SHOT_GAP_S)
-    meta = {"id": "%d" % int(time.time() * 1000), "score": round(score, 4), "where": where}
-    _log("motion", id=meta["id"], score=meta["score"], shots=len(shots))
+    meta = {"id": eid, "score": round(score, 4), "where": where}
+    _log("motion", id=eid, score=meta["score"], shots=len(shots), clip=got)
     if shots:
-      threading.Thread(target=_send_event, args=(shots, meta), daemon=True).start()
+      threading.Thread(target=_send_event, args=(shots, meta, self.clips.verdict), daemon=True).start()
 
 
 def main():
@@ -314,6 +362,7 @@ def main():
   fix, home = _load_fix(), _home()
   last_reason, last_fix_save = None, 0.0
   _set_watch(False)
+  threading.Thread(target=_shipper, daemon=True).start()
   while True:
     sm.update(100)
     now = time.monotonic()
@@ -340,11 +389,16 @@ def main():
     d = arm.tick(now, offroad, at_home, v_lpf, _ssh_busy() if at_home and offroad else False, os.path.exists(OFF_FLAG))
     if d.reason != last_reason:
       _log("state", reason=d.reason, v=None if v_lpf is None else round(v_lpf, 2), home=at_home)
+      if d.reason in DISARMS + ("watching",) and not (d.reason == "driving" and last_reason in (None, "driving")):
+        threading.Thread(target=_send_state, args=(d.reason, None if v_lpf is None else round(v_lpf, 2)), daemon=True).start()
       last_reason = d.reason
     if d.topup:
       _log("topup_request", v=round(v_lpf, 2), n=arm.requests)
       threading.Thread(target=_send_topup, args=({"v": round(v_lpf, 2), "n": arm.requests},), daemon=True).start()
     if d.sleep:
+      if watcher is not None:
+        watcher.close(now)
+        watcher = None
       _set_watch(False)
       _log("home_sleep", v=None if v_lpf is None else round(v_lpf, 2))
       params.put_bool("DoShutdown", True)
@@ -361,6 +415,7 @@ def main():
           continue
       watcher.step(now, None if fix is None else [round(fix[0], 5), round(fix[1], 5)])
     elif watcher is not None:
+      watcher.close(now)   # ignition, the 12 V floor, home: the open clip is finished as it stands
       watcher = None
 
 

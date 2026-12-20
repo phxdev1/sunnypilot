@@ -73,7 +73,7 @@ def livestream(started: bool, params: Params, CP: car.CarParams) -> bool:
 
 def sentry_watch(started: bool, params: Params, CP: car.CarParams) -> bool:
   # Canopy Sentry (Dec 7): the camera runs offroad only while canopy/sentry.py says it is watching (a file, not a param:
-  # params_keys.h is compiled)
+  # params_keys.h is compiled). Dec 21: the livestream encoder (the clip ring) and sensord (the bump trigger) too.
   return (not started) and os.path.exists("/data/canopy/sentry/watching")
 
 def use_copyparty(started, params, CP: car.CarParams) -> bool:
@@ -119,7 +119,7 @@ procs = [
 
   NativeProcess("loggerd", "openpilot/system/loggerd", ["./loggerd"], logging),
   NativeProcess("encoderd", "openpilot/system/loggerd", ["./encoderd"], only_onroad),
-  NativeProcess("stream_encoderd", "openpilot/system/loggerd", ["./encoderd", "--stream"], or_(livestream, notcar)),
+  NativeProcess("stream_encoderd", "openpilot/system/loggerd", ["./encoderd", "--stream"], or_(livestream, or_(notcar, sentry_watch))),
   PythonProcess("logmessaged", "openpilot.system.logmessaged", always_run),
 
   NativeProcess("camerad", "openpilot/system/camerad", ["./camerad"], or_(driverview, or_(livestream, sentry_watch)), enabled=not WEBCAM),
@@ -134,7 +134,7 @@ procs = [
   PythonProcess("mapsd", "openpilot.selfdrive.navigation.mapsd", navigation),
   PythonProcess("dmonitoringmodeld", "openpilot.selfdrive.modeld.dmonitoringmodeld", driverview, enabled=(WEBCAM or not PC)),
 
-  PythonProcess("sensord", "openpilot.system.sensord.sensord", only_onroad, enabled=not PC),
+  PythonProcess("sensord", "openpilot.system.sensord.sensord", or_(only_onroad, sentry_watch), enabled=not PC),
   PythonProcess("ui", "openpilot.selfdrive.ui.ui", always_run),
   PythonProcess("soundd", "openpilot.selfdrive.ui.soundd", driverview),
   PythonProcess("locationd", "openpilot.selfdrive.locationd.locationd", only_onroad),
