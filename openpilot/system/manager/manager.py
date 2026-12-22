@@ -230,6 +230,12 @@ def main() -> None:
     HARDWARE.reboot()
   elif params.get_bool("DoShutdown"):
     cloudlog.warning("shutdown")
+    # canopy/true_off.py: keep the panda out of stop mode, whose wake resets it and boots the comma again
+    try:
+      from openpilot.sunnypilot.canopy import true_off
+      cloudlog.warning(f"true_off held={true_off.hold_off(params.get('LastManagerExitReason') or '')}")
+    except Exception:
+      cloudlog.exception("true_off")
     HARDWARE.shutdown()
 
 
