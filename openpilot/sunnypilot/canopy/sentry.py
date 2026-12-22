@@ -373,7 +373,7 @@ def main():
   sm = messaging.SubMaster(["deviceState", "peripheralState", gps])
   arm, watcher = Arm(), None
   park = pp.Park(pp.count_boot(True))   # a drive resets it within a second of starting
-  last_report = -pp.REPORT_S
+  last_report, last_offroad = -pp.REPORT_S, True
   v_lpf, v_t, amps = None, None, None
   fix, home = _load_fix(), _home()
   last_reason, last_fix_save = None, 0.0
@@ -406,9 +406,10 @@ def main():
     low = park.tick(offroad, at_home)
     d = arm.tick(now, offroad, at_home, v_lpf, _ssh_busy() if offroad else False, os.path.exists(OFF_FLAG),
                  park_boots=park.boots, low=low)
-    if offroad and v_lpf is not None and now - last_report >= pp.REPORT_S:
-      last_report = now
-      threading.Thread(target=pp.report, args=(_post, v_lpf, amps, at_home, park.boots, low), daemon=True).start()
+    if v_lpf is not None and (now - last_report >= pp.REPORT_S or offroad != last_offroad):
+      last_report, last_offroad = now, offroad   # and at once when a drive starts or ends, so Forge expects silence
+      threading.Thread(target=pp.report, args=(_post, v_lpf, amps, at_home, park.boots, low),
+                       kwargs={"driving": not offroad}, daemon=True).start()
     if d.reason != last_reason:
       _log("state", reason=d.reason, v=None if v_lpf is None else round(v_lpf, 2), home=at_home)
       if d.reason in DISARMS + ("watching",) and not (d.reason == "driving" and last_reason in (None, "driving")):

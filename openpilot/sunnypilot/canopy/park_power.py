@@ -11,7 +11,7 @@ state it has: NO_SLEEP_FLAG keeps hardwared from shutting down (power_monitoring
 extras off (process_config.py: UI and screen, model warmup, updates, uploads, backups, map data, stats), Sentry does
 not watch, and at home the LTE radio is off (the home Wi-Fi still carries the 12 V reports). The first drive clears it.
 
-Every REPORT_S parked, and once before a shutdown, the 12 V goes to Forge (/canopy/sentry/battery), which alerts
+Every REPORT_S (marked driving on the road), and once before a shutdown, the 12 V goes to Forge (/canopy/sentry/battery), which alerts
 Mark's phone when it runs low or when the comma goes quiet while it was falling. Files, not params: params_keys.h is
 compiled.
 """
@@ -100,11 +100,11 @@ class Park:
     return low
 
 
-def report(post, v, amps, at_home, boots, low, sleeping=False):
+def report(post, v, amps, at_home, boots, low, sleeping=False, driving=False):
   """One 12 V reading to Forge. Never raises: a missing report is what Forge's silence timer is for."""
   try:
     post("/battery", {"v": None if v is None else round(v, 2), "a": None if amps is None else round(amps, 3),
-                      "home": at_home, "boots": boots, "low": low, "sleeping": sleeping}, timeout=15)
+                      "home": at_home, "boots": boots, "low": low, "sleeping": sleeping, "driving": driving}, timeout=15)
     return True
   except Exception:
     return False

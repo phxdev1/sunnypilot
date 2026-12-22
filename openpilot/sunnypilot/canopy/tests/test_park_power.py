@@ -50,7 +50,8 @@ def test_report_never_raises():
   assert not pp.report(down, 11.5, 0.2, True, 2, True)
   got = []
   assert pp.report(lambda path, body, timeout: got.append((path, body)), 11.456, 0.2134, False, 1, False, sleeping=True)
-  assert got == [("/battery", {"v": 11.46, "a": 0.213, "home": False, "boots": 1, "low": False, "sleeping": True})]
+  assert got == [("/battery", {"v": 11.46, "a": 0.213, "home": False, "boots": 1, "low": False, "sleeping": True,
+                               "driving": False})]
 
 
 def _src(mod):
