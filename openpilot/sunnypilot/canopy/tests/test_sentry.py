@@ -20,8 +20,8 @@ def home(a, now, v=12.2, busy=False):
 
 
 def test_constants_are_marks():
-  # Dec 22, after the 12 V ran flat: floor 11.6 -> 12.0 and top-up 11.8 -> 12.2 wait for Mark's OK with this change
-  assert (s.CUTOFF_V, s.TOPUP_V, s.HOME_SLEEP_S, s.AWAY_M, s.TOPUP_MAX) == (12.0, 12.2, 7200, 150, 2)
+  # Dec 22, after the 12 V ran flat: floor 11.6 -> 11.8 and top-up 11.8 -> 12.0 (Mark, Dec 22) with this change
+  assert (s.CUTOFF_V, s.TOPUP_V, s.HOME_SLEEP_S, s.AWAY_M, s.TOPUP_MAX) == (11.8, 12.0, 7200, 150, 2)
 
 
 def test_watches_away_after_the_arm_delay_only():
@@ -50,10 +50,10 @@ def test_unknown_location_neither_watches_nor_sleeps():
 def test_low_12v_asks_for_a_topup_then_stops_at_the_cutoff():
   a = arm()
   away(a, 0)
-  r = away(a, 300, v=12.19)
+  r = away(a, 300, v=11.99)
   assert r.topup and r.watch
-  assert not away(a, 301, v=12.19).topup          # one request, then wait for the rise
-  r = away(a, 400, v=11.99)
+  assert not away(a, 301, v=11.99).topup          # one request, then wait for the rise
+  r = away(a, 400, v=11.79)
   assert not r.watch and r.sleep                  # never below the cutoff, top-up or not; then the comma sleeps
 
 

@@ -40,9 +40,9 @@ from openpilot.sunnypilot.canopy import sentry_clip as sc
 
 AWAY_M = 150                 # parked farther than this from home: Sentry may watch
 ARM_DELAY_S = 120            # after the car turns off, so walking away from it is not an event
-CUTOFF_V = 12.0              # Mark said 11.6 on Dec 7; Dec 22: read under load that is ~15 % charge (needs his OK)
+CUTOFF_V = 11.8              # Mark, Dec 22 (was 11.6; read under the comma's own load)
 UNCUT_V = 12.4               # back on after a cut only once the 12 V has clearly recovered (a top-up, a drive)
-TOPUP_V = 12.2               # above the floor, so a top-up is asked for before the cut (was 11.8)
+TOPUP_V = 12.0               # above the floor, so a top-up is asked for before the cut (Mark, Dec 22)
 TOPUP_RISE_V = 13.5          # the DC-DC is charging: Mark saw 14.1 V with the climate on
 TOPUP_WAIT_S = 180
 TOPUP_GAP_S = 1200
