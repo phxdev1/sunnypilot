@@ -12,9 +12,14 @@ climate through Home Assistant's "Vehicle: Climate On". Below TOPUP_V, parked aw
 expects the 12 V above TOPUP_RISE_V within TOPUP_WAIT_S. A request with no rise is tried once more; at most TOPUP_MAX per
 parked stop, and TOPUP_GAP_S after one that worked. Below CUTOFF_V Sentry stops watching until the 12 V is back above
 UNCUT_V. The comma's own low-voltage shutdown never fired in 10 days at 11.0 V (cause open), so this does not rely on it.
+Dec 22 (the 12 V ran flat): the floor was 11.6 V, read under the comma's own ~0.25 A, which is a lead-acid battery near
+15 % charged; it is now CUTOFF_V. Time counts too: Sentry watches at most WATCH_MAX_S per parked stop. Once it stops
+for the floor or the time, the comma sleeps, and a boot with no drive since (park_power.py) never watches again.
 
 At home the comma sleeps (DoShutdown) after HOME_SLEEP_S parked, unless something is talking to it over ssh (a drive
-pull, an update); it boots again with the ignition. Sentry never watches at home.
+pull, an update); it boots again with the ignition. Sentry never watches at home. A park boot (the comma came back
+with no drive since) sleeps again after park_power.BOUNCE_SLEEP_S; after park_power.BOUNCE_MAX of them it stops
+asking and parks in the low state instead (park_power.py), since the comma four does not stay off.
 
 The camera: camerad runs offroad only while WATCH_FLAG exists (system/manager/process_config.py, sentry_watch). A file,
 not a param, because params_keys.h is compiled. Touch OFF_FLAG (/data/canopy/sentry_off) to stop Sentry and the top-ups;
@@ -30,18 +35,20 @@ import urllib.request
 
 import numpy as np
 
+from openpilot.sunnypilot.canopy import park_power as pp
 from openpilot.sunnypilot.canopy import sentry_clip as sc
 
 AWAY_M = 150                 # parked farther than this from home: Sentry may watch
 ARM_DELAY_S = 120            # after the car turns off, so walking away from it is not an event
-CUTOFF_V = 11.6              # Mark, Dec 7
+CUTOFF_V = 12.0              # Mark said 11.6 on Dec 7; Dec 22: read under load that is ~15 % charge (needs his OK)
 UNCUT_V = 12.4               # back on after a cut only once the 12 V has clearly recovered (a top-up, a drive)
-TOPUP_V = 11.8
+TOPUP_V = 12.2               # above the floor, so a top-up is asked for before the cut (was 11.8)
 TOPUP_RISE_V = 13.5          # the DC-DC is charging: Mark saw 14.1 V with the climate on
 TOPUP_WAIT_S = 180
 TOPUP_GAP_S = 1200
 TOPUP_MAX = 2                # per parked stop: a long stop cannot keep running the climate off the main pack
 HOME_SLEEP_S = 7200          # Mark, Dec 7: two hours parked at home
+WATCH_MAX_S = 6 * 3600       # Dec 22: per parked stop; about 2 Ah at the 0.3 A a watching comma draws (estimate)
 V_TAU_S = 60.0               # low pass on the 12 V, so the camera starting or a door opening is not a cut
 
 WATCH_FPS = 2.0
@@ -93,17 +100,22 @@ class Arm:
     self.last_good = None     # when a top-up last showed a rise
     self.cut = False
 
-  def tick(self, now, offroad, at_home, v, busy, off):
+  def tick(self, now, offroad, at_home, v, busy, off, park_boots=0, low=False):
     if not offroad:
       self._new_stop(None)
       return Decision(reason="driving")
     if self.since is None:
       self._new_stop(now)
     parked_s = now - self.since
+    if low:
+      return Decision(reason="low_park")   # the comma does not stay off: no watching, no more shutdowns
+    sleep_s = pp.BOUNCE_SLEEP_S if park_boots >= 1 else HOME_SLEEP_S
     if at_home is None:
       return Decision(reason="no_fix")
     if at_home:
-      return Decision(sleep=parked_s >= HOME_SLEEP_S and not busy, reason="home")
+      return Decision(sleep=parked_s >= sleep_s and not busy, reason="home")
+    if park_boots >= 1:
+      return Decision(sleep=parked_s >= sleep_s and not busy, reason="slept")   # Sentry already stopped here
     if off:
       return Decision(reason="off")
     topup = False
@@ -122,7 +134,9 @@ class Arm:
         topup, self.pending = True, now
         self.requests += 1
     if self.cut:
-      return Decision(topup=topup, reason="low_12v")
+      return Decision(topup=topup, sleep=not busy, reason="low_12v")
+    if parked_s >= WATCH_MAX_S:
+      return Decision(topup=topup, sleep=not busy, reason="budget")
     if parked_s < ARM_DELAY_S:
       return Decision(topup=topup, reason="arming")
     return Decision(watch=True, topup=topup, reason="watching")
@@ -206,7 +220,7 @@ def _send_event(shots, meta, on_verdict=None):
     _log("event_failed", id=meta["id"], error=type(e).__name__)
 
 
-DISARMS = ("driving", "home", "off", "low_12v", "no_fix")
+DISARMS = ("driving", "home", "off", "low_12v", "no_fix", "budget", "slept", "low_park")
 
 
 def _send_state(reason, v):
@@ -358,7 +372,9 @@ def main():
   gps = get_gps_location_service(params)
   sm = messaging.SubMaster(["deviceState", "peripheralState", gps])
   arm, watcher = Arm(), None
-  v_lpf, v_t = None, None
+  park = pp.Park(pp.count_boot(True))   # a drive resets it within a second of starting
+  last_report = -pp.REPORT_S
+  v_lpf, v_t, amps = None, None, None
   fix, home = _load_fix(), _home()
   last_reason, last_fix_save = None, 0.0
   _set_watch(False)
@@ -369,6 +385,7 @@ def main():
     offroad = not sm["deviceState"].started
     if sm.updated["peripheralState"]:
       v = sm["peripheralState"].voltage / 1000.0
+      amps = sm["peripheralState"].current / 1000.0
       if 6.0 < v < 20.0:
         dt = 0.0 if v_t is None else now - v_t
         v_lpf = v if v_lpf is None else v_lpf + (v - v_lpf) * min(1.0, dt / V_TAU_S)
@@ -386,7 +403,12 @@ def main():
           except OSError:
             pass
     at_home = None if (fix is None or home is None) else dist_m(fix, home) <= AWAY_M
-    d = arm.tick(now, offroad, at_home, v_lpf, _ssh_busy() if at_home and offroad else False, os.path.exists(OFF_FLAG))
+    low = park.tick(offroad, at_home)
+    d = arm.tick(now, offroad, at_home, v_lpf, _ssh_busy() if offroad else False, os.path.exists(OFF_FLAG),
+                 park_boots=park.boots, low=low)
+    if offroad and v_lpf is not None and now - last_report >= pp.REPORT_S:
+      last_report = now
+      threading.Thread(target=pp.report, args=(_post, v_lpf, amps, at_home, park.boots, low), daemon=True).start()
     if d.reason != last_reason:
       _log("state", reason=d.reason, v=None if v_lpf is None else round(v_lpf, 2), home=at_home)
       if d.reason in DISARMS + ("watching",) and not (d.reason == "driving" and last_reason in (None, "driving")):
@@ -400,7 +422,8 @@ def main():
         watcher.close(now)
         watcher = None
       _set_watch(False)
-      _log("home_sleep", v=None if v_lpf is None else round(v_lpf, 2))
+      _log("home_sleep" if at_home else "sleep", reason=d.reason, v=None if v_lpf is None else round(v_lpf, 2))
+      pp.report(_post, v_lpf, amps, at_home, park.boots, low, sleeping=True)   # so Forge expects the silence
       params.put_bool("DoShutdown", True)
       time.sleep(60)
       continue

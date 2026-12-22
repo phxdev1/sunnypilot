@@ -3,6 +3,7 @@ topped up through the climate (it reads 14.1 V with climate on) and Sentry stops
 after 2 h parked."""
 import numpy as np
 
+from openpilot.sunnypilot.canopy import park_power as pp
 from openpilot.sunnypilot.canopy import sentry as s
 
 
@@ -19,7 +20,8 @@ def home(a, now, v=12.2, busy=False):
 
 
 def test_constants_are_marks():
-  assert (s.CUTOFF_V, s.TOPUP_V, s.HOME_SLEEP_S, s.AWAY_M, s.TOPUP_MAX) == (11.6, 11.8, 7200, 150, 2)
+  # Dec 22, after the 12 V ran flat: floor 11.6 -> 12.0 and top-up 11.8 -> 12.2 wait for Mark's OK with this change
+  assert (s.CUTOFF_V, s.TOPUP_V, s.HOME_SLEEP_S, s.AWAY_M, s.TOPUP_MAX) == (12.0, 12.2, 7200, 150, 2)
 
 
 def test_watches_away_after_the_arm_delay_only():
@@ -48,10 +50,11 @@ def test_unknown_location_neither_watches_nor_sleeps():
 def test_low_12v_asks_for_a_topup_then_stops_at_the_cutoff():
   a = arm()
   away(a, 0)
-  r = away(a, 300, v=11.79)
+  r = away(a, 300, v=12.19)
   assert r.topup and r.watch
-  assert not away(a, 301, v=11.79).topup          # one request, then wait for the rise
-  assert not away(a, 400, v=11.59).watch          # never below the cutoff, top-up or not
+  assert not away(a, 301, v=12.19).topup          # one request, then wait for the rise
+  r = away(a, 400, v=11.99)
+  assert not r.watch and r.sleep                  # never below the cutoff, top-up or not; then the comma sleeps
 
 
 def test_a_failed_topup_is_tried_once_more_then_given_up():
@@ -100,10 +103,38 @@ def test_home_sleep_after_two_hours_unless_busy():
   assert home(a, 7300).sleep
 
 
-def test_never_sleeps_away_from_home():
+def test_away_it_sleeps_only_once_sentry_has_stopped():
   a = arm()
   away(a, 0)
-  assert not away(a, 99999).sleep
+  assert not away(a, s.WATCH_MAX_S - 1).sleep     # still watching
+  r = away(a, s.WATCH_MAX_S)
+  assert r.sleep and not r.watch and r.reason == "budget"   # time counts, not only the 12 V
+  assert not away(a, s.WATCH_MAX_S + 1, busy=True).sleep   # not under a drive pull
+
+
+def test_a_park_boot_away_does_not_watch_again_and_sleeps_soon():
+  a = arm()
+  r = a.tick(0, offroad=True, at_home=False, v=12.5, busy=False, off=False, park_boots=1)
+  assert not r.watch and not r.sleep and r.reason == "slept"
+  assert a.tick(pp.BOUNCE_SLEEP_S, offroad=True, at_home=False, v=12.5, busy=False, off=False, park_boots=1).sleep
+
+
+def test_a_park_boot_at_home_sleeps_after_minutes_not_hours():
+  a = arm()
+  assert not a.tick(0, offroad=True, at_home=True, v=12.2, busy=False, off=False, park_boots=1).sleep
+  assert a.tick(pp.BOUNCE_SLEEP_S, offroad=True, at_home=True, v=12.2, busy=False, off=False, park_boots=1).sleep
+
+
+def test_low_park_never_watches_or_sleeps():
+  a = arm()
+  for at_home in (True, False):
+    r = a.tick(99999, offroad=True, at_home=at_home, v=11.0, busy=False, off=False, park_boots=5, low=True)
+    assert (r.watch, r.sleep, r.topup, r.reason) == (False, False, False, "low_park")
+
+
+def test_driving_ends_low_park():
+  a = arm()
+  assert a.tick(0, offroad=False, at_home=True, v=13.5, busy=False, off=False, park_boots=5, low=True).reason == "driving"
 
 
 # --- motion ----------------------------------------------------------------------------------------------------------

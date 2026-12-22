@@ -76,6 +76,11 @@ def sentry_watch(started: bool, params: Params, CP: car.CarParams) -> bool:
   # params_keys.h is compiled). Dec 21: the livestream encoder (the clip ring) and sensord (the bump trigger) too.
   return (not started) and os.path.exists("/data/canopy/sentry/watching")
 
+def not_low_park(started: bool, params: Params, CP: car.CarParams) -> bool:
+  # Canopy park power (Dec 22): a parked comma that keeps coming straight back after a shutdown keeps the offroad
+  # extras off (canopy/park_power.py writes the file, the first drive removes it; a drive never waits on it)
+  return started or not os.path.exists("/data/canopy/power/low_park")
+
 def use_copyparty(started, params, CP: car.CarParams) -> bool:
   return bool(params.get_bool("EnableCopyparty"))
 
@@ -135,7 +140,7 @@ procs = [
   PythonProcess("dmonitoringmodeld", "openpilot.selfdrive.modeld.dmonitoringmodeld", driverview, enabled=(WEBCAM or not PC)),
 
   PythonProcess("sensord", "openpilot.system.sensord.sensord", or_(only_onroad, sentry_watch), enabled=not PC),
-  PythonProcess("ui", "openpilot.selfdrive.ui.ui", always_run),
+  PythonProcess("ui", "openpilot.selfdrive.ui.ui", not_low_park),
   PythonProcess("soundd", "openpilot.selfdrive.ui.soundd", driverview),
   PythonProcess("locationd", "openpilot.selfdrive.locationd.locationd", only_onroad),
   NativeProcess("_pandad", "openpilot/selfdrive/pandad", ["./pandad"], always_run, enabled=False),
@@ -160,8 +165,8 @@ procs = [
   PythonProcess("hardwared", "openpilot.system.hardware.hardwared", always_run),
   PythonProcess("modem", "openpilot.common.hardware.comma.modem", always_run, enabled=COMMA_HARDWARE),
   PythonProcess("tombstoned", "openpilot.system.tombstoned", always_run, enabled=not PC),
-  PythonProcess("updated", "openpilot.system.updated.updated", only_offroad, enabled=not PC),
-  PythonProcess("uploader", "openpilot.system.loggerd.uploader", uploader_ready),
+  PythonProcess("updated", "openpilot.system.updated.updated", and_(only_offroad, not_low_park), enabled=not PC),
+  PythonProcess("uploader", "openpilot.system.loggerd.uploader", and_(uploader_ready, not_low_park)),
   PythonProcess("statsd", "openpilot.sunnypilot.system.statsd", always_run),
 
   # debug procs
@@ -178,16 +183,16 @@ procs = [
 # sunnypilot
 procs += [
   # Models
-  PythonProcess("models_manager", "openpilot.sunnypilot.models.manager", only_offroad),
+  PythonProcess("models_manager", "openpilot.sunnypilot.models.manager", and_(only_offroad, not_low_park)),
   NativeProcess("modeld_tinygrad", "openpilot/sunnypilot/modeld_v2", ["./modeld"], and_(only_onroad, is_tinygrad_model)),
-  PythonProcess("modeld_warmup", "openpilot.sunnypilot.modeld_v2.warmup", only_offroad),
+  PythonProcess("modeld_warmup", "openpilot.sunnypilot.modeld_v2.warmup", and_(only_offroad, not_low_park)),
 
   # Backup
-  PythonProcess("backup_manager", "openpilot.sunnypilot.sunnylink.backups.manager", and_(only_offroad, sunnylink_ready_shim)),
+  PythonProcess("backup_manager", "openpilot.sunnypilot.sunnylink.backups.manager", and_(and_(only_offroad, sunnylink_ready_shim), not_low_park)),
 
   # mapd
   NativeProcess("mapd", Paths.mapd_root(), ["bash", "-c", f"{MAPD_PATH} > /dev/null 2>&1"], mapd_ready),
-  PythonProcess("mapd_manager", "openpilot.sunnypilot.mapd.mapd_manager", always_run),
+  PythonProcess("mapd_manager", "openpilot.sunnypilot.mapd.mapd_manager", not_low_park),
 
   PythonProcess("gps_fuser", "openpilot.sunnypilot.selfdrive.locationd.gps_fuser", only_onroad),
 
@@ -211,6 +216,6 @@ if os.path.exists("../../third_party/copyparty/copyparty-sfx.py"):
   copyparty_args += ["-p8080"]
   copyparty_args += ["-z"]
   copyparty_args += ["-q"]
-  procs += [NativeProcess("copyparty-sfx", "openpilot/third_party/copyparty", ["./copyparty-sfx.py", *copyparty_args], and_(only_offroad, use_copyparty))]
+  procs += [NativeProcess("copyparty-sfx", "openpilot/third_party/copyparty", ["./copyparty-sfx.py", *copyparty_args], and_(and_(only_offroad, use_copyparty), not_low_park))]
 
 managed_processes = {p.name: p for p in procs}
