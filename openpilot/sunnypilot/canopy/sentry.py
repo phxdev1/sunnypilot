@@ -13,13 +13,15 @@ expects the 12 V above TOPUP_RISE_V within TOPUP_WAIT_S. A request with no rise 
 parked stop, and TOPUP_GAP_S after one that worked. Below CUTOFF_V Sentry stops watching until the 12 V is back above
 UNCUT_V. The comma's own low-voltage shutdown never fired in 10 days at 11.0 V (cause open), so this does not rely on it.
 Dec 22 (the 12 V ran flat): the floor was 11.6 V, read under the comma's own ~0.25 A, which is a lead-acid battery near
-15 % charged; it is now CUTOFF_V. Time counts too: Sentry watches at most WATCH_MAX_S per parked stop. Once it stops
-for the floor or the time, the comma sleeps, and a boot with no drive since (park_power.py) never watches again.
+15 % charged; Mark set CUTOFF_V, judged on the smoothed 12 V. Time counts too: Sentry watches at most WATCH_MAX_S per
+parked stop, across reboots (STOP). Away from home, or when where is unknown, Sentry owns the comma: no schedule, no
+low park. When it stops for the floor or the time it finishes and ships the open clip, has Forge tell Mark's phone
+once, then sleeps; true_off.py keeps it off until the ignition.
 
-At home the comma sleeps (DoShutdown) after HOME_SLEEP_S parked, unless something is talking to it over ssh (a drive
-pull, an update); it boots again with the ignition. Sentry never watches at home. A park boot (the comma came back
-with no drive since) sleeps again after park_power.BOUNCE_SLEEP_S; after park_power.BOUNCE_MAX of them it stops
-asking and parks in the low state instead (park_power.py), since the comma four does not stay off.
+At home the comma sleeps (DoShutdown) after schedule.home_idle_s parked unless a keep-awake lease holds it (awake.py:
+a lease or an interactive ssh session; the 5-minute drive pull does not count). It boots again with the ignition.
+Sentry never watches at home. If the comma still comes back with no drive (park_power.py), the low park state is the
+home-only fallback.
 
 The camera: camerad runs offroad only while WATCH_FLAG exists (system/manager/process_config.py, sentry_watch). A file,
 not a param, because params_keys.h is compiled. Touch OFF_FLAG (/data/canopy/sentry_off) to stop Sentry and the top-ups;
@@ -35,19 +37,22 @@ import urllib.request
 
 import numpy as np
 
+from openpilot.sunnypilot.canopy import awake
 from openpilot.sunnypilot.canopy import park_power as pp
+from openpilot.sunnypilot.canopy import schedule
 from openpilot.sunnypilot.canopy import sentry_clip as sc
 
 AWAY_M = 150                 # parked farther than this from home: Sentry may watch
 ARM_DELAY_S = 120            # after the car turns off, so walking away from it is not an event
-CUTOFF_V = 11.8              # Mark, Dec 22 (was 11.6; read under the comma's own load)
+CUTOFF_V = 11.8              # Mark, Dec 22 (final; was 11.6, then 12.0 in a draft), judged on the smoothed 12 V
 UNCUT_V = 12.4               # back on after a cut only once the 12 V has clearly recovered (a top-up, a drive)
-TOPUP_V = 12.0               # above the floor, so a top-up is asked for before the cut (Mark, Dec 22)
+TOPUP_V = 12.0               # a little above the floor, so a top-up is asked for before the cut
 TOPUP_RISE_V = 13.5          # the DC-DC is charging: Mark saw 14.1 V with the climate on
 TOPUP_WAIT_S = 180
 TOPUP_GAP_S = 1200
 TOPUP_MAX = 2                # per parked stop: a long stop cannot keep running the climate off the main pack
-HOME_SLEEP_S = 7200          # Mark, Dec 7: two hours parked at home
+HOME_SLEEP_S = 1800          # Dec 22: at home off after 30 min parked; schedule.py may give longer when a drive is likely
+MIN_UP_S = 300               # no sleep in the first 5 min after a boot
 WATCH_MAX_S = 6 * 3600       # Dec 22: per parked stop; about 2 Ah at the 0.3 A a watching comma draws (estimate)
 V_TAU_S = 60.0               # low pass on the 12 V, so the camera starting or a door opening is not a cut
 
@@ -67,6 +72,9 @@ DIR = "/data/canopy/sentry"
 WATCH_FLAG = DIR + "/watching"
 OFF_FLAG = "/data/canopy/sentry_off"
 LOG = DIR + "/log.jsonl"
+OWN_FLAG = DIR + "/owns"      # hardwared does not shut down while this is fresh (power_monitoring.py)
+STOP = DIR + "/stop.json"     # time parked so far this stop, so a reboot away resumes the same budget
+FLUSH_S = 180                # before Sentry's last sleep: how long the outbox gets to reach Forge
 FIX = DIR + "/last_fix.json"
 HOME = "/data/canopy/garage.json"
 FORGE = os.environ.get("CANOPY_SENTRY_URL", "https://forge.mpvt.io/canopy/sentry")
@@ -81,41 +89,52 @@ def dist_m(a, b):
 
 
 class Decision:
-  __slots__ = ("watch", "topup", "sleep", "reason")
+  __slots__ = ("watch", "topup", "sleep", "reason", "notice")
 
-  def __init__(self, watch=False, topup=False, sleep=False, reason=""):
-    self.watch, self.topup, self.sleep, self.reason = watch, topup, sleep, reason
+  def __init__(self, watch=False, topup=False, sleep=False, reason="", notice=False):
+    self.watch, self.topup, self.sleep, self.reason, self.notice = watch, topup, sleep, reason, notice
 
 
 class Arm:
-  """What Sentry should do this second. Pure: the caller supplies time, location, 12 V and whether anyone is busy."""
+  """What Sentry should do this second. Pure: the caller supplies time, location, 12 V and whether anyone is busy.
 
-  def __init__(self):
+  Away from home (or where is unknown) Sentry owns the comma: it watches until its own floor or time budget, then
+  says so once (Decision.notice) and sleeps. A reboot away resumes the same stop: spent_s carries the time already
+  parked (sentry.py saves it), so the budget is per parked stop, not per boot. At home the schedule decides the sleep
+  (home_idle_s, schedule.py) and Sentry never watches. The low park state (park_power.py) is a home-only fallback.
+  """
+
+  def __init__(self, spent_s=0.0, born=None):
     self._new_stop(None)
+    self.spent = float(spent_s or 0.0)
+    self.born = born
 
   def _new_stop(self, now):
     self.since = now
+    self.spent = 0.0
     self.requests = 0
     self.pending = None       # time of the top-up request still waiting for a rise
     self.last_good = None     # when a top-up last showed a rise
     self.cut = False
+    self.told = False         # "Sentry is stopping" said for this stop
 
-  def tick(self, now, offroad, at_home, v, busy, off, park_boots=0, low=False):
+  def parked_s(self, now):
+    return 0.0 if self.since is None else self.spent + now - self.since
+
+  def tick(self, now, offroad, at_home, v, busy, off, low=False, home_idle_s=HOME_SLEEP_S):
+    if self.born is None:
+      self.born = now
     if not offroad:
       self._new_stop(None)
       return Decision(reason="driving")
     if self.since is None:
-      self._new_stop(now)
-    parked_s = now - self.since
-    if low:
-      return Decision(reason="low_park")   # the comma does not stay off: no watching, no more shutdowns
-    sleep_s = pp.BOUNCE_SLEEP_S if park_boots >= 1 else HOME_SLEEP_S
-    if at_home is None:
-      return Decision(reason="no_fix")
+      self.since = now
+    parked_s = self.parked_s(now)
+    young = now - self.born < MIN_UP_S   # never shut down in the first minutes after a boot (it may be the ignition)
     if at_home:
-      return Decision(sleep=parked_s >= sleep_s and not busy, reason="home")
-    if park_boots >= 1:
-      return Decision(sleep=parked_s >= sleep_s and not busy, reason="slept")   # Sentry already stopped here
+      if low:
+        return Decision(reason="low_park")   # fallback only: the comma did not stay off
+      return Decision(sleep=parked_s >= home_idle_s and not busy and not young, reason="home")
     if off:
       return Decision(reason="off")
     topup = False
@@ -133,10 +152,13 @@ class Arm:
           and (self.last_good is None or now - self.last_good >= TOPUP_GAP_S)):
         topup, self.pending = True, now
         self.requests += 1
-    if self.cut:
-      return Decision(topup=topup, sleep=not busy, reason="low_12v")
-    if parked_s >= WATCH_MAX_S:
-      return Decision(topup=topup, sleep=not busy, reason="budget")
+    stop = "low_12v" if self.cut else ("budget" if parked_s >= WATCH_MAX_S else None)
+    if stop:
+      # a top-up still on its way gets its chance before the comma goes off for good
+      waiting = self.pending is not None and now - self.pending <= TOPUP_WAIT_S
+      notice = not self.told and not waiting
+      self.told = self.told or notice
+      return Decision(topup=topup, sleep=not busy and not young and not waiting and self.told, reason=stop, notice=notice)
     if parked_s < ARM_DELAY_S:
       return Decision(topup=topup, reason="arming")
     return Decision(watch=True, topup=topup, reason="watching")
@@ -251,21 +273,6 @@ def _send_topup(meta):
     _log("topup_failed", error=type(e).__name__)
 
 
-def _ssh_busy():
-  """Someone is connected over ssh (Forge pulling a drive, leafci shipping): do not sleep under them."""
-  for path in ("/proc/net/tcp", "/proc/net/tcp6"):
-    try:
-      with open(path) as f:
-        next(f)
-        for line in f:
-          p = line.split()
-          if p[3] == "01" and int(p[1].rsplit(":", 1)[1], 16) == 22:
-            return True
-    except (OSError, StopIteration, ValueError, IndexError):
-      pass
-  return False
-
-
 def _home():
   try:
     with open(HOME) as f:
@@ -282,6 +289,68 @@ def _load_fix():
     return float(g["lat"]), float(g["lon"])
   except Exception:
     return None
+
+
+def _load_spent():
+  try:
+    with open(STOP) as f:
+      return float(json.load(f)["parked_s"])
+  except Exception:
+    return 0.0
+
+
+def _save_spent(parked_s):
+  try:
+    os.makedirs(DIR, exist_ok=True)
+    if parked_s is None:
+      if os.path.exists(STOP):
+        os.remove(STOP)
+      return
+    with open(STOP + ".tmp", "w") as f:
+      json.dump({"parked_s": round(parked_s)}, f)
+    os.replace(STOP + ".tmp", STOP)
+  except OSError:
+    pass
+
+
+def _write_v(v):
+  try:
+    os.makedirs(os.path.dirname(awake.V_FILE), exist_ok=True)
+    with open(awake.V_FILE, "w") as f:
+      f.write("%.2f" % v)
+  except OSError:
+    pass
+
+
+def _flush_outbox(deadline_s=FLUSH_S):
+  """The last clips go to Forge before the comma goes off (they would wait for the next drive otherwise)."""
+  post = sc.http_post(FORGE + "/clip", _token, USER_AGENT)
+  end = time.monotonic() + deadline_s
+  while time.monotonic() < end:
+    try:
+      sc.ship(post, log=_log)
+      if not sc.outbox_items():
+        return True
+    except Exception as e:
+      _log("flush_failed", error=type(e).__name__)
+    time.sleep(10)
+  return False
+
+
+def _touch(path):
+  try:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "a"):
+      os.utime(path)
+  except OSError:
+    pass
+
+
+def _rm_flag(path):
+  try:
+    os.remove(path)
+  except OSError:
+    pass
 
 
 def _set_watch(on):
@@ -371,12 +440,12 @@ def main():
   params = Params()
   gps = get_gps_location_service(params)
   sm = messaging.SubMaster(["deviceState", "peripheralState", gps])
-  arm, watcher = Arm(), None
+  arm, watcher = Arm(spent_s=_load_spent()), None
   park = pp.Park(pp.count_boot(True))   # a drive resets it within a second of starting
   last_report, last_offroad = -pp.REPORT_S, True
   v_lpf, v_t, amps = None, None, None
   fix, home = _load_fix(), _home()
-  last_reason, last_fix_save = None, 0.0
+  last_reason, last_fix_save, last_spent_save, prev_offroad, last_own = None, 0.0, 0.0, True, 0.0
   _set_watch(False)
   threading.Thread(target=_shipper, daemon=True).start()
   while True:
@@ -403,9 +472,19 @@ def main():
           except OSError:
             pass
     at_home = None if (fix is None or home is None) else dist_m(fix, home) <= AWAY_M
-    low = park.tick(offroad, at_home)
-    d = arm.tick(now, offroad, at_home, v_lpf, _ssh_busy() if offroad else False, os.path.exists(OFF_FLAG),
-                 park_boots=park.boots, low=low)
+    if not offroad and prev_offroad:
+      schedule.log_drive(time.time())
+      _save_spent(None)
+    prev_offroad = offroad
+    low = park.tick(offroad, at_home is True)
+    busy = awake.status(v_lpf)["held"] if offroad else False
+    idle_s = schedule.home_idle_s(time.time(), v_lpf) if at_home else HOME_SLEEP_S
+    d = arm.tick(now, offroad, at_home, v_lpf, busy, os.path.exists(OFF_FLAG), low=low, home_idle_s=idle_s)
+    if offroad and now - last_spent_save >= 60:
+      last_spent_save = now
+      _save_spent(arm.parked_s(now))
+      if v_lpf is not None:
+        _write_v(v_lpf)
     if v_lpf is not None and (now - last_report >= pp.REPORT_S or offroad != last_offroad):
       last_report, last_offroad = now, offroad   # and at once when a drive starts or ends, so Forge expects silence
       threading.Thread(target=pp.report, args=(_post, v_lpf, amps, at_home, park.boots, low),
@@ -418,6 +497,24 @@ def main():
     if d.topup:
       _log("topup_request", v=round(v_lpf, 2), n=arm.requests)
       threading.Thread(target=_send_topup, args=({"v": round(v_lpf, 2), "n": arm.requests},), daemon=True).start()
+    owns = offroad and d.reason in ("watching", "arming")
+    if owns and now - last_own >= 30:
+      last_own = now
+      _touch(OWN_FLAG)
+    elif not owns and last_own:
+      last_own = 0.0
+      _rm_flag(OWN_FLAG)
+    if d.notice:
+      if watcher is not None:
+        watcher.close(now)   # a clip still open is finished as it stands and shipped below
+        watcher = None
+      _set_watch(False)
+      shipped = _flush_outbox()
+      _log("stopping", reason=d.reason, v=None if v_lpf is None else round(v_lpf, 2), shipped=shipped)
+      try:   # Forge tells Mark's phone once: "Sentry is stopping to save the car's battery", with the 12 V
+        _post("/state", {"reason": d.reason, "v": None if v_lpf is None else round(v_lpf, 2), "stopping": True}, timeout=20)
+      except Exception:
+        pass
     if d.sleep:
       if watcher is not None:
         watcher.close(now)

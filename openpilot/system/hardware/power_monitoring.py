@@ -132,6 +132,12 @@ class PowerMonitoring:
     # Canopy park power (Dec 22): the comma four comes straight back after a parked shutdown, so after a few of those
     # canopy/park_power.py parks it in a low state instead, and a shutdown would only buy another boot
     should_shutdown &= not os.path.exists("/data/canopy/power/no_sleep")
+    # Canopy Sentry (Dec 22): parked away, Sentry owns the comma and ends the watch at its own floor and budget
+    # (canopy/sentry.py). It touches the flag every 30 s; a stale one (Sentry gone) no longer holds.
+    try:
+      should_shutdown &= not (time.time() - os.path.getmtime("/data/canopy/sentry/owns") < 180)
+    except OSError:
+      pass
     should_shutdown |= self.params.get_bool("ForcePowerDown")
     should_shutdown &= started_seen or (now > MIN_ON_TIME_S)
     return should_shutdown

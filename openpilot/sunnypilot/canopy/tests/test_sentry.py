@@ -1,27 +1,29 @@
-"""Sentry, log-only phase (Dec 7). Mark: the camera watches whenever the car is parked away from home; the 12 V is
-topped up through the climate (it reads 14.1 V with climate on) and Sentry stops at 11.6 V; at home the comma sleeps
-after 2 h parked."""
+"""Sentry (Dec 7; Sentry exception Dec 22). Mark: away from home Sentry owns the comma and watches until its own floor
+(11.8 V, smoothed) or time budget, a reboot or an unknown location included; it asks for a climate top-up a little above
+the floor; at home it never watches and the schedule decides the sleep."""
 import numpy as np
 
-from openpilot.sunnypilot.canopy import park_power as pp
 from openpilot.sunnypilot.canopy import sentry as s
 
-
-def arm():
-  return s.Arm()
+T0 = 1000.0   # well after the boot, past MIN_UP_S
 
 
-def away(a, now, v=12.2, busy=False, offroad=True, off=False):
-  return a.tick(now, offroad=offroad, at_home=False, v=v, busy=busy, off=off)
+def arm(spent_s=0.0):
+  return s.Arm(spent_s=spent_s, born=0.0)
 
 
-def home(a, now, v=12.2, busy=False):
-  return a.tick(now, offroad=True, at_home=True, v=v, busy=busy, off=False)
+def away(a, now, v=12.4, busy=False, offroad=True, off=False, at_home=False, low=False):
+  return a.tick(T0 + now, offroad=offroad, at_home=at_home, v=v, busy=busy, off=off, low=low)
+
+
+def home(a, now, v=12.4, busy=False, idle_s=s.HOME_SLEEP_S, low=False):
+  return a.tick(T0 + now, offroad=True, at_home=True, v=v, busy=busy, off=False, low=low, home_idle_s=idle_s)
 
 
 def test_constants_are_marks():
-  # Dec 22, after the 12 V ran flat: floor 11.6 -> 11.8 and top-up 11.8 -> 12.0 (Mark, Dec 22) with this change
-  assert (s.CUTOFF_V, s.TOPUP_V, s.HOME_SLEEP_S, s.AWAY_M, s.TOPUP_MAX) == (11.8, 12.0, 7200, 150, 2)
+  # Dec 22, final: floor 11.8 V (SENTRY_FLOOR.txt), top-up a little above it, home off after 30 min unless a drive is likely
+  assert (s.CUTOFF_V, s.TOPUP_V, s.HOME_SLEEP_S, s.AWAY_M, s.TOPUP_MAX) == (11.8, 12.0, 1800, 150, 2)
+  assert s.CUTOFF_V < s.TOPUP_V < s.UNCUT_V
 
 
 def test_watches_away_after_the_arm_delay_only():
@@ -40,41 +42,59 @@ def test_never_watches_at_home_or_while_driving_or_when_switched_off():
   assert not away(a, 999, off=True).watch
 
 
-def test_unknown_location_neither_watches_nor_sleeps():
+def test_unknown_location_is_treated_as_away_and_watches():
   a = arm()
-  a.tick(0, offroad=True, at_home=None, v=12.2, busy=False, off=False)
-  r = a.tick(9999, offroad=True, at_home=None, v=12.2, busy=False, off=False)
-  assert not r.watch and not r.sleep
+  away(a, 0, at_home=None)
+  r = away(a, 999, at_home=None)
+  assert r.watch and not r.sleep and r.reason == "watching"
 
 
-def test_low_12v_asks_for_a_topup_then_stops_at_the_cutoff():
+def test_away_overnight_watches_until_the_budget_then_says_so_once_and_sleeps():
   a = arm()
   away(a, 0)
-  r = away(a, 300, v=11.99)
-  assert r.topup and r.watch
-  assert not away(a, 301, v=11.99).topup          # one request, then wait for the rise
-  r = away(a, 400, v=11.79)
-  assert not r.watch and r.sleep                  # never below the cutoff, top-up or not; then the comma sleeps
+  for t in range(600, s.WATCH_MAX_S, 3600):
+    assert away(a, t).watch                       # a night away on a healthy 12 V: watching throughout
+  r = away(a, s.WATCH_MAX_S)
+  assert (r.watch, r.notice, r.sleep, r.reason) == (False, True, True, "budget")
+  r = away(a, s.WATCH_MAX_S + 60)
+  assert r.sleep and not r.notice                 # told once only
+
+
+def test_low_12v_asks_for_a_topup_first_then_stops_at_the_floor():
+  a = arm()
+  away(a, 0)
+  r = away(a, 300, v=11.95)
+  assert r.topup and r.watch                       # under 12.0: the climate is asked for, still above the floor
+  assert not away(a, 301, v=11.95).topup           # one request, then wait for the rise
+  r = away(a, 400, v=11.75)
+  assert not r.watch and not r.sleep and r.reason == "low_12v"   # the top-up in flight gets its chance
+  r = away(a, 300 + s.TOPUP_WAIT_S + 1, v=11.75)
+  assert r.topup and not r.sleep                   # no rise: the second and last try
+  r = away(a, 300 + 2 * s.TOPUP_WAIT_S + 2, v=11.75)
+  assert (r.notice, r.sleep) == (True, True)       # nothing helped: tell Mark, then sleep
+
+
+def test_a_topup_that_works_keeps_watching():
+  a = arm()
+  away(a, 0)
+  away(a, 300, v=11.95)
+  away(a, 400, v=14.1)                             # climate on: the DC-DC is charging the 12 V
+  assert away(a, 500, v=12.6).watch
+
+
+def test_a_trigger_in_the_last_minute_before_the_limit_is_still_watched():
+  a = arm()
+  away(a, 0)
+  assert away(a, s.WATCH_MAX_S - 30).watch         # the clip it opens is shipped by the notice step before the sleep
 
 
 def test_a_failed_topup_is_tried_once_more_then_given_up():
   a = arm()
   away(a, 0)
-  assert away(a, 300, v=11.75).topup
-  assert away(a, 300 + s.TOPUP_WAIT_S + 1, v=11.75).topup   # no rise in time: the second and last try
-  assert not away(a, 300 + 3 * s.TOPUP_WAIT_S, v=11.75).topup
-  assert not away(a, 9999, v=11.75).topup
-
-
-def test_a_topup_that_worked_waits_before_the_next_and_the_cap_holds():
-  a = arm()
-  away(a, 0)
-  assert away(a, 300, v=11.7).topup
-  away(a, 400, v=14.1)                             # climate on: the DC-DC is charging the 12 V
-  assert not away(a, 500, v=11.7).topup            # too soon after a good one
-  assert away(a, 400 + s.TOPUP_GAP_S + 1, v=11.7).topup
-  away(a, 400 + s.TOPUP_GAP_S + 60, v=14.1)
-  assert not away(a, 400 + 3 * s.TOPUP_GAP_S, v=11.7).topup  # two per parked stop at most
+  assert away(a, 300, v=11.9).topup
+  assert away(a, 300 + s.TOPUP_WAIT_S + 1, v=11.9).topup
+  assert not away(a, 300 + 3 * s.TOPUP_WAIT_S, v=11.9).topup
+  assert not away(a, 9999, v=11.9).topup
 
 
 def test_cut_clears_once_the_12v_is_back_up():
@@ -86,55 +106,52 @@ def test_cut_clears_once_the_12v_is_back_up():
 
 
 def test_a_new_drive_resets_the_stop():
-  a = arm()
+  a = arm(spent_s=5000)
   away(a, 0)
-  away(a, 300, v=11.7)
-  away(a, 300 + s.TOPUP_WAIT_S + 1, v=11.7)
+  away(a, 300, v=11.9)
+  away(a, 300 + s.TOPUP_WAIT_S + 1, v=11.9)
   away(a, 5000, offroad=False)
   away(a, 6000)
-  assert away(a, 6300, v=11.7).topup
+  assert a.parked_s(T0 + 6000) == 0 and away(a, 6300, v=11.9).topup
 
 
-def test_home_sleep_after_two_hours_unless_busy():
+def test_a_reboot_away_resumes_watching_and_keeps_the_budget():
+  a = arm(spent_s=3600)                            # an hour already watched before the reboot
+  assert away(a, 0).watch                          # not "slept": it watches again, at once
+  r = away(a, s.WATCH_MAX_S - 3600)
+  assert r.reason == "budget" and r.sleep          # the budget counts the hour before the reboot
+
+
+def test_reboot_away_with_a_spent_budget_never_sleeps_in_the_first_minutes():
+  a = s.Arm(spent_s=s.WATCH_MAX_S, born=0.0)
+  r = a.tick(10.0, offroad=True, at_home=False, v=12.4, busy=False, off=False)
+  assert r.reason == "budget" and not r.sleep      # it may be the ignition: wait out MIN_UP_S
+  assert a.tick(s.MIN_UP_S + 1, offroad=True, at_home=False, v=12.4, busy=False, off=False).sleep
+
+
+def test_home_sleep_after_the_schedule_idle_unless_held():
   a = arm()
   home(a, 0)
-  assert not home(a, 7199).sleep
-  assert not home(a, 7201, busy=True).sleep        # a drive pull or an update over ssh finishes first
-  assert home(a, 7300).sleep
+  assert not home(a, 1799).sleep
+  assert not home(a, 1801, busy=True).sleep        # a keep-awake lease or someone typing over ssh
+  assert home(a, 1900).sleep
+  b = arm()
+  home(b, 0, idle_s=3600)
+  assert not home(b, 1900, idle_s=3600).sleep      # a drive is likely soon: up to an hour
 
 
-def test_away_it_sleeps_only_once_sentry_has_stopped():
+def test_low_park_is_home_only_and_never_stops_sentry_away():
   a = arm()
-  away(a, 0)
-  assert not away(a, s.WATCH_MAX_S - 1).sleep     # still watching
-  r = away(a, s.WATCH_MAX_S)
-  assert r.sleep and not r.watch and r.reason == "budget"   # time counts, not only the 12 V
-  assert not away(a, s.WATCH_MAX_S + 1, busy=True).sleep   # not under a drive pull
-
-
-def test_a_park_boot_away_does_not_watch_again_and_sleeps_soon():
-  a = arm()
-  r = a.tick(0, offroad=True, at_home=False, v=12.5, busy=False, off=False, park_boots=1)
-  assert not r.watch and not r.sleep and r.reason == "slept"
-  assert a.tick(pp.BOUNCE_SLEEP_S, offroad=True, at_home=False, v=12.5, busy=False, off=False, park_boots=1).sleep
-
-
-def test_a_park_boot_at_home_sleeps_after_minutes_not_hours():
-  a = arm()
-  assert not a.tick(0, offroad=True, at_home=True, v=12.2, busy=False, off=False, park_boots=1).sleep
-  assert a.tick(pp.BOUNCE_SLEEP_S, offroad=True, at_home=True, v=12.2, busy=False, off=False, park_boots=1).sleep
-
-
-def test_low_park_never_watches_or_sleeps():
-  a = arm()
-  for at_home in (True, False):
-    r = a.tick(99999, offroad=True, at_home=at_home, v=11.0, busy=False, off=False, park_boots=5, low=True)
-    assert (r.watch, r.sleep, r.topup, r.reason) == (False, False, False, "low_park")
+  r = home(a, 99999, v=11.0, low=True)
+  assert (r.watch, r.sleep, r.reason) == (False, False, "low_park")
+  b = arm()
+  away(b, 0, low=True)
+  assert away(b, 999, low=True).watch
 
 
 def test_driving_ends_low_park():
   a = arm()
-  assert a.tick(0, offroad=False, at_home=True, v=13.5, busy=False, off=False, park_boots=5, low=True).reason == "driving"
+  assert away(a, 0, offroad=False, at_home=True, low=True).reason == "driving"
 
 
 # --- motion ----------------------------------------------------------------------------------------------------------
