@@ -64,6 +64,7 @@ the tailnet and nowhere else (not from the LTE side, not from home Wi-Fi).
                "age_s"}, nearest first, at most 8. GET /rear answers {"rear": ...} and the bus carries it (topic "rear",
                key "around") at most 2/s. Display and logging only: the live blind spot still comes from leaf_bsm.py
                in card, and nothing that steers or changes lanes reads this. /data/canopy/rear_off stops it.
+  /hud "gear" (Dec 22): "P", "R", "N" or "D" from carState.gearShifter (null when unknown); a change goes out at once.
   /hud "lanechange" (Dec 19): a lane change Canopy announces before it moves (canopy/lc_announce.py), from
                /dev/shm/canopy/lane_change.json while under 2 s old, else null: {"id", "phase": pause|blocked|go|cancel|chime,
                "side", "reason", "why", "left_s", "pause_s", "cue": announce|cancel|chime, "text", "seq", "ct"}. Nav says
@@ -650,6 +651,19 @@ def lane_change():
   return _lc["data"]
 
 
+_GEAR = {"park": "P", "reverse": "R", "neutral": "N", "drive": "D", "low": "D", "brake": "D", "eco": "D", "sport": "D",
+         "manumatic": "D"}
+
+
+def gear_letter(g):
+  """carState.gearShifter as P, R, N or D (null when unknown), so the phone can switch to the camera in reverse.
+  Read only: the gear the car already reports."""
+  try:
+    return _GEAR.get(str(g))
+  except Exception:
+    return None
+
+
 def build_frame(sm) -> dict:
   md = sm["modelV2"]
   cs = sm["carState"]
@@ -682,6 +696,7 @@ def build_frame(sm) -> dict:
     "rear": rear_frame(),
     "closure": closure(),
     "lanechange": lane_change(),
+    "gear": gear_letter(cs.gearShifter),
   }
   lk = None
   try:
