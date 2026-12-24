@@ -34,6 +34,10 @@ try:
   from openpilot.sunnypilot.canopy.turn_model import TurnModel, apply_led
 except Exception:
   TurnModel = apply_led = None
+try:
+  from openpilot.sunnypilot.canopy.turn_exit import TurnExit
+except Exception:
+  TurnExit = None
 
 REPLAY = "REPLAY" in os.environ
 
@@ -138,6 +142,8 @@ class Car:
     self.boost = Boost() if Boost is not None and self.CP.brand == "nissan" else None
     # Canopy turn model: a learned lead on the angle and a narrower Boost, off unless /data/canopy/turn_model_on
     self.turn_model = TurnModel() if TurnModel is not None and self.boost is not None else None
+    # Canopy turn exit: let go before a strong hand faults the EPS, and start unwinding in time (canopy/turn_exit.py)
+    self.turn_exit = TurnExit() if TurnExit is not None and self.CP.brand == "nissan" else None
 
     self.CP.alternativeExperience = 0
     # mads
@@ -296,6 +302,8 @@ class Car:
     if self.sm.all_alive(['carControl']):
       # send car controls over can
       now_nanos = self.can_log_mono_time if REPLAY else int(time.monotonic() * 1e9)
+      if self.turn_exit is not None:
+        CC = self.turn_exit.shape(CS, CC)   # never raises; the same CC when it has nothing to change
       # Canopy Boost: set the LKAS torque limit before the controller builds this frame's LKAS message. Boost is a
       # grant update() must renew every frame; expire_grant puts stock back once it is not renewed, whatever happened.
       if self.boost is not None:
