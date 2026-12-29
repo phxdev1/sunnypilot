@@ -1,4 +1,4 @@
-"""Tests for canopy/turn_plan.py: the planned turn from a stop. Shadow only: it logs, it never steers."""
+"""Tests for canopy/turn_plan.py: the planned turn from a stop. It steers only while a plan is live; everything else is logged."""
 import ast
 import json
 import math
@@ -48,15 +48,18 @@ class Car:
   def gps(self):
     return LA0 + self.y / self.lib.my, LO0 + self.x / self.lib.mx, (90 - math.degrees(self.h)) % 360
 
-  def go(self, plan, v, side, seconds, camera=0.0, steer=True, dt=0.05):
+  def go(self, plan, v, side, seconds, camera=0.0, steer=True, dt=0.05, torque=0.0, sent=None):
     evs, outs = [], []
     for _ in range(int(seconds / dt)):
       self.t += dt
       cam = camera(self) if callable(camera) else camera
-      out = plan.step(self.t, v, *self.gps(), True, side, cam, 0.2)
+      out = plan.step(self.t, v, *self.gps(), True, side, cam, 0.2, torque)
       if plan.ev:
         evs.append(dict(plan.ev))
       outs.append(out)
+      if sent is not None:
+        sent.append(plan.cmd)
+        out = plan.cmd                                             # the car gets only what a live plan sends
       c = out if (out is not None and steer) else cam
       self.h += -c * v * dt
       self.x += v * math.cos(self.h) * dt
@@ -219,18 +222,19 @@ def shadow_drive(tmp_path, lib_passes, **kw):
     dict(r="d%d" % i, mid=p["mid"], tot=int(round(p["tot"] * 1000)), xy=np.round(p["xy"] * 10).astype(int).tolist(),
          h=np.round(p["h"] * 1000).astype(int).tolist()) for i, p in enumerate(lib_passes)])))
   clock = [0.0]
-  sh = tp.TurnPlanShadow(lib_path=str(f), log_path=str(tmp_path / "shadow.jsonl"), off_path=str(tmp_path / "off"),
-                         clock=lambda: clock[0], wall=lambda: 1000.0 + clock[0], threads=False, **kw)
+  sh = tp.TurnPlanner(lib_path=str(f), log_path=str(tmp_path / "shadow.jsonl"), off_path=str(tmp_path / "off"),
+                      steer_off_path=str(tmp_path / "steer_off"), clock=lambda: clock[0], wall=lambda: 1000.0 + clock[0],
+                      threads=False, **kw)
   return sh, clock
 
 
-def run_shadow(sh, clock, lib, fused=True):
+def run_shadow(sh, clock, lib, fused=True, lat_active=False, move=3.0, torque=0.0, signal=1):
   car = Car(lib)
   rets = []
-  for v, secs in ((8.0, 11.0), (3.0, 8.6), (0.0, 2.0), (3.0, 30.0)):
+  for v, secs in ((8.0, 11.0), (3.0, 8.6), (0.0, 2.0), (move, 90.0 / move)):
     for _ in range(int(secs / 0.05)):
       clock[0] += 0.05
-      rets.append(sh.frame(v, Msg(*car.gps(), fused=fused), 1, 0.0, 0.2))
+      rets.append(sh.frame(v, Msg(*car.gps(), fused=fused), 1, 0.0, 0.2, torque, lat_active, signal))
       c = sh.plan.out if sh.plan.out is not None else 0.0
       car.h += -c * v * 0.05
       car.x += v * math.cos(car.h) * 0.05
@@ -248,7 +252,8 @@ def test_shadow_logs_the_turn_and_returns_nothing(tmp_path):
   kinds = [r.get("e", "frames") for r in recs]
   assert kinds.count("start") == 2 and "stopped" in kinds and kinds[-2:] == ["end", "frames"]
   f = recs[-1]["f"]
-  assert len(f) > 50 and all(len(row) == 8 for row in f) and min(row[3] for row in f) < -0.08
+  assert len(f) > 50 and all(len(row) == 10 for row in f) and min(row[3] for row in f) < -0.08
+  assert all(row[9] == 0 for row in f)                             # lateral was off: nothing was sent
   assert sh.errors == 0
 
 
@@ -277,8 +282,8 @@ def test_shadow_never_raises_and_gives_up_after_a_few_errors(tmp_path):
 
 def test_shadow_with_no_file_on_the_car(tmp_path):
   clock = [0.0]
-  sh = tp.TurnPlanShadow(lib_path=str(tmp_path / "none.json"), log_path=str(tmp_path / "s.jsonl"), off_path=str(tmp_path / "off"),
-                         clock=lambda: clock[0], wall=lambda: 5.0, threads=False)
+  sh = tp.TurnPlanner(lib_path=str(tmp_path / "none.json"), log_path=str(tmp_path / "s.jsonl"), off_path=str(tmp_path / "off"),
+                      steer_off_path=str(tmp_path / "steer_off"), clock=lambda: clock[0], wall=lambda: 5.0, threads=False)
   run_shadow(sh, clock, tp.Library([track()], LA0, LO0, DS))
   recs = [json.loads(x) for x in open(tmp_path / "s.jsonl")]
   assert recs[0]["e"] == "no_file" and all(r["e"] in ("no_file", "no_place") for r in recs) and sh.errors == 0
@@ -292,20 +297,154 @@ def test_log_stops_growing_at_the_cap(tmp_path, monkeypatch):
   assert os.path.getsize(tmp_path / "shadow.jsonl") == size
 
 
-def test_modeld_only_logs_it():
-  """In modeld the shadow is built once and its frame() is called as a bare statement: nothing it returns is used."""
+def three():
+  return lib_of(track(), track(0.3), track(-0.3))
+
+
+def live_start(lib, crawl=1.0):
+  """up to the stop, then off at a crawl with steering allowed: the plan, the car, the start event"""
+  car, plan = Car(lib), tp.TurnPlan(lib, steer=True)
+  approach(car, plan)
+  sent = []
+  ev, _ = car.go(plan, crawl, 1, 0.5, sent=sent)
+  return car, plan, ev[0], sent
+
+
+def test_from_a_stop_on_three_of_his_passes_the_plan_is_live_and_what_it_sends_makes_the_turn():
+  car, plan, start, sent = live_start(three())
+  assert start["e"] == "start" and start["live"] is True and start["shadow"] is None
+  ev, _ = car.go(plan, 3.0, 1, 30.0, sent=sent)
+  assert ev[-1]["e"] == "end" and ev[-1]["live"] is True
+  assert min(c for c in sent if c is not None) < -0.08 and sent[-1] is None
+  assert abs(tp.wrap(car.h - math.pi)) < math.radians(8) and abs(car.y - R) < 1.0
+
+
+def test_shadow_plans_send_nothing():
+  for lib, crawl, steer, why in ((lib_of(track(), track(0.2)), 1.0, True, "few"),          # two passes
+                                 (lib_of(track(), track(), track()), 1.0, False, None),     # steering not allowed
+                                 (three(), 3.0, True, "rolling")):                          # moved off too fast to call it a stop
+    car, plan = Car(lib), tp.TurnPlan(lib, steer=steer)
+    approach(car, plan)
+    sent = []
+    ev, outs = car.go(plan, crawl, 1, 12.0, steer=False, sent=sent)
+    assert ev[0]["e"] == "start" and ev[0]["live"] is False and ev[0]["shadow"] == why
+    assert set(sent) == {None} and any(o is not None for o in outs)
+
+
+def test_one_drive_is_not_enough_however_many_passes():
+  lib = lib_of(track(), track(0.2), track(-0.2))
+  for p in lib.passes:
+    p["r"] = "same"
+  car, plan = Car(lib), tp.TurnPlan(lib, steer=True)
+  approach(car, plan)
+  ev, _ = car.go(plan, 1.0, 1, 0.5)
+  assert ev[0]["live"] is False and ev[0]["shadow"] == "few"
+
+
+def test_a_rolling_start_stays_shadow_until_the_car_has_stopped():
+  lib = three()
+  car, plan = Car(lib), tp.TurnPlan(lib, steer=True)
+  ev = approach(car, plan)                                      # under 4 m/s on the way in: a plan, but shadow
+  assert ev[0]["e"] == "start" and ev[0]["live"] is False and ev[0]["shadow"] == "rolling" and ev[1]["e"] == "stopped"
+  ev, _ = car.go(plan, 1.0, 1, 0.5)
+  assert ev[0]["live"] is True
+
+
+def test_no_signal_that_way_means_shadow():
+  for signal, live in ((1, True), (0, False), (-1, False)):
+    lib = three()
+    car, plan = Car(lib), tp.TurnPlan(lib, steer=True)
+    approach(car, plan)
+    car.t += 0.05
+    plan.step(car.t, 1.0, *car.gps(), True, 1, 0.0, 0.2, 0.0, signal)
+    assert plan.ev["e"] == "start" and plan.ev["live"] is live and plan.ev["shadow"] == (None if live else "no_signal")
+
+
+def test_stopped_in_a_queue_well_back_from_the_corner_stays_shadow():
+  lib = three()
+  car, plan = Car(lib), tp.TurnPlan(lib, steer=True)
+  approach(car, plan, stop_y=-30.0)                             # the middle of the turn is some 36 m ahead
+  ev, _ = car.go(plan, 1.0, 1, 0.5)
+  assert ev[0]["e"] == "start" and ev[0]["live"] is False and ev[0]["shadow"] == "far" and ev[0]["ahead"] > tp.LIVE_AHEAD_M
+  car.go(plan, 1.0, 1, 18.0)                                    # creeps up to 12 m short and stops again
+  ev, _ = car.go(plan, 0.0, 1, 2.0)
+  assert ev[-1]["e"] == "stopped"
+  ev, _ = car.go(plan, 1.0, 1, 0.5)
+  assert ev[0]["live"] is True and ev[0]["ahead"] < tp.LIVE_AHEAD_M
+
+
+def test_his_hand_against_it_ends_it_at_once_and_with_it_does_not():
+  car, plan, _, sent = live_start(three())
+  car.go(plan, 2.0, 1, 2.0, sent=sent)
+  assert sent[-1] is not None and sent[-1] < 0                   # a left: negative curvature
+  ev, _ = car.go(plan, 2.0, 1, 0.5, torque=2.0, sent=sent)        # his hand helping it left: nothing ends
+  assert ev == [] and sent[-1] is not None
+  ev, _ = car.go(plan, 2.0, 1, 0.15, torque=-2.0, sent=sent)      # against it, but not yet for HAND_S
+  assert ev == [] and sent[-1] is not None
+  ev, _ = car.go(plan, 2.0, 1, 0.2, torque=-2.0, sent=sent)
+  assert ev[0]["e"] == "end" and ev[0]["why"] == "hand" and sent[-1] is None
+  ev, _ = car.go(plan, 2.0, 1, 5.0, sent=sent)                    # and it does not come back on this turn
+  assert ev == [] and set(sent[-90:]) == {None}
+
+
+def test_a_light_hand_does_not_end_it():
+  car, plan, _, sent = live_start(three())
+  ev, _ = car.go(plan, 2.0, 1, 3.0, torque=-1.0, sent=sent)
+  assert ev == [] and sent[-1] is not None
+
+
+def test_a_car_that_is_not_following_the_plan_is_let_go():
+  car, plan, _, sent = live_start(three())
+  ev, _ = car.go(plan, 2.0, 1, 12.0, steer=False)                 # goes straight on whatever the plan says
+  assert ev[0]["e"] == "end" and ev[0]["why"] == "off_line" and plan.cmd is None
+
+
+def test_too_fast_and_it_is_let_go():
+  car, plan, _, sent = live_start(three())
+  ev, _ = car.go(plan, 8.5, 1, 0.2, sent=sent)
+  assert ev[0]["e"] == "end" and ev[0]["why"] == "fast" and sent[-1] is None
+
+
+def test_planner_sends_only_with_lateral_on_and_logs_what_it_sent(tmp_path):
+  passes = [track(), track(0.3), track(-0.3)]
+  sh, clock = shadow_drive(tmp_path, passes)
+  rets = run_shadow(sh, clock, tp.Library(passes, LA0, LO0, DS), lat_active=True, move=1.2)
+  sent = [x for x in rets if x is not None]
+  assert len(sent) > 50 and min(sent) < -0.08 and all(abs(x) <= tp.CURV_MAX for x in sent)
+  recs = [json.loads(x) for x in open(tmp_path / "shadow.jsonl")]
+  starts = [x for x in recs if x.get("e") == "start"]
+  assert [x["live"] for x in starts] == [False, True]             # rolling in, then from the stop
+  f = recs[-1]["f"]
+  assert all(row[9] == 1 for row in f)
+  sh2, clock2 = shadow_drive(tmp_path, passes)
+  assert set(run_shadow(sh2, clock2, tp.Library(passes, LA0, LO0, DS), lat_active=False, move=1.2)) == {None}
+
+
+def test_steer_off_switch_keeps_it_to_logging(tmp_path):
+  (tmp_path / "steer_off").write_text("")
+  passes = [track(), track(0.3), track(-0.3)]
+  sh, clock = shadow_drive(tmp_path, passes)
+  rets = run_shadow(sh, clock, tp.Library(passes, LA0, LO0, DS), lat_active=True, move=1.2)
+  assert set(rets) == {None}
+  recs = [json.loads(x) for x in open(tmp_path / "shadow.jsonl")]
+  assert [x["live"] for x in recs if x.get("e") == "start"] == [False, False] and len(recs[-1]["f"]) > 50
+
+
+def test_modeld_sends_it_only_when_the_planner_returns_something():
+  """In modeld the planner is built once; its one frame() call sits in a try, and the camera's action is replaced
+  only inside `if _tp is not None`, keeping the camera's acceleration and stop."""
   here = os.path.dirname(os.path.abspath(__file__))
   src = open(os.path.join(here, "..", "..", "..", "selfdrive", "modeld", "modeld.py")).read()
   tree = ast.parse(src)
-  uses = [n for n in ast.walk(tree) if isinstance(n, ast.Name) and n.id == "TPS"]
-  assert len(uses) == 2
-  stmts = [n for n in ast.walk(tree) if isinstance(n, ast.Expr) and isinstance(n.value, ast.Call) and
-           isinstance(n.value.func, ast.Attribute) and isinstance(n.value.func.value, ast.Name) and n.value.func.value.id == "TPS"]
-  assert len(stmts) == 1 and stmts[0].value.func.attr == "frame"
-  assigns = [n for n in ast.walk(tree) if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "TPS" for t in n.targets)]
-  assert len(assigns) == 1
-  call = src[src.index("TPS.frame("):]
-  assert "action.desiredCurvature" in call[:400] and "action.desiredCurvature =" not in src[src.index("TPS.frame("):]
+  assert len([n for n in ast.walk(tree) if isinstance(n, ast.Name) and n.id == "TPS"]) == 2
+  tries = [n for n in ast.walk(tree) if isinstance(n, ast.Try) and "TPS.frame(" in ast.get_source_segment(src, n)]
+  assert len(tries) == 1
+  body = ast.get_source_segment(src, tries[0])
+  assert body.count("TPS.frame(") == 1 and "_tp = TPS.frame(" in body and "if _tp is not None:" in body
+  assert "desiredAcceleration=action.desiredAcceleration" in body and "shouldStop=action.shouldStop" in body
+  assert isinstance(tries[0].handlers[0].type, ast.Name) and tries[0].handlers[0].type.id == "Exception"
+  after = src[src.index(body) + len(body):]
+  assert after.lstrip().startswith("prev_action = action") and "_tp" not in after
 
 
 def test_the_module_imports_nothing_from_the_car():

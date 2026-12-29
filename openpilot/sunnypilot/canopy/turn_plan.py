@@ -1,9 +1,18 @@
-"""Canopy turn plan, shadow only: the turn from a stop, planned while the car waits.
+"""Canopy turn plan: the turn from a stop, planned while the car waits. TOUCHES STEERING when a plan is live.
 
 Mark's idea (Dec 27): at a stop with a turn coming, plan the turn from how he has driven this corner before, and
 follow that line by distance, not time, until the camera can see the exit. The simulator on Forge
 (/opt/scratch/leaf-sim/loop) made 17 of 17 such turns with it against 9 for the camera alone.
-Nothing here steers. step() returns what it would ask for; the caller only logs it.
+A plan is LIVE (modeld sends its curvature in place of the camera's) only when all of this holds; every other plan
+is shadow, computed and logged the same way but never sent:
+  - his turn signal is on that way as it starts (a turn asked for only by the route or his habits stays shadow);
+  - it started below LIVE_START_MS, that is from a stop or a crawl (rolling starts stay shadow until their logs say more);
+  - it rests on at least LIVE_MIN_PASSES of his passes from LIVE_MIN_DRIVES drives, and the GPS fit held to LIVE_FIT_M;
+  - the middle of the turn is within LIVE_AHEAD_M (creeping in a queue farther back, the camera keeps the lane);
+  - /data/canopy/turn_plan_steer_off does not exist.
+A live plan ends at once, and the camera has the car again, when his hand pushes against it (HAND_NM for HAND_S), when
+the car is more than LIVE_OFF_DEG off the plan's heading, or above LIVE_MAX_MS. It is blind to traffic, people and
+anything in the road: his foot decides when and how fast, and his hand always wins.
 
 Forge builds the passes from every recorded drive (/opt/scratch/leaf-sim/loop/tp_lib.py) and pushes
 /data/canopy/turn_plans.json (canopy_sync):
@@ -30,13 +39,14 @@ the line. No pass, no plan: the camera drives as it does today.
 
 The same file runs in the simulator (simfast.py mode 5), so what is logged on the car can be laid next to it.
 
-On the car modeld calls TurnPlanShadow.frame() once per model frame, after the desire step. It returns nothing and
-never raises. The passes load in their own thread; while a plan runs, one line per frame is kept in memory and handed
+On the car modeld calls TurnPlanner.frame() once per model frame, right after the camera's own action is worked out,
+and sends what it returns in place of the camera's curvature; None (no live plan, lateral off, any doubt or error)
+leaves the camera's untouched. It never raises. The passes load in their own thread; while a plan runs, one line per frame is kept in memory and handed
 to a writer thread when the plan ends, so modeld's loop never waits on a file. LOG_PATH, JSON lines:
   {"k":"ev","wall":s,"t":s,"e":"start","side":1,"v":..,"n":passes,"drives":..,"ahead":m,"off":m,"tot":deg,"others":..,"fit":m}
   {"k":"ev",..,"e":"no_line"|"no_place"|"stopped"|"end","why":"camera"|"end"|"dropped",..}
   ("ms" on an event line is the longest one frame of this has taken modeld so far this drive)
-  {"k":"f","t0":s,"f":[[dt s, d m, turned deg, plan curvature, weight, camera curvature, speed, pressed],...]}
+  {"k":"f","t0":s,"f":[[dt s, d m, turned deg, plan curvature, weight, camera curvature, speed, hand Nm, lateral on, sent],...]}
 """
 import json
 import math
@@ -49,7 +59,8 @@ import numpy as np
 
 LIB_PATH = "/data/canopy/turn_plans.json"
 LOG_PATH = "/data/canopy/turn_plan_shadow.jsonl"
-OFF_PATH = "/data/canopy/turn_plan_off"      # touch it and the shadow does nothing at all
+OFF_PATH = "/data/canopy/turn_plan_off"      # touch it and none of this runs
+STEER_OFF_PATH = "/data/canopy/turn_plan_steer_off"   # touch it and plans are only logged, never sent (read at drive start)
 MAX_BYTES = 8_000_000                        # the log stops growing here
 
 START_MAX_MS = 4.0      # a turn asked for above this speed is left to the camera (it makes 71 of 76 of those)
@@ -72,6 +83,16 @@ FIT_M = 80.0            # the car's track over this distance is laid on its GPS 
 FIT_MIN = 8             # fixes needed, spread over at least FIT_SPAN_M
 FIT_SPAN_M = 12.0
 FIT_EVERY_M = 0.5       # one fix kept per this distance
+
+LIVE_START_MS = 1.5     # only a plan that starts this slow may steer
+LIVE_MIN_PASSES = 3     # on unseen drives, lines from one or two passes were the weak ones (1.5 m against 1.0 m)
+LIVE_MIN_DRIVES = 2
+LIVE_FIT_M = 1.5
+LIVE_AHEAD_M = 25.0     # and only with the middle of the turn this close: a queue farther back is not "at the corner"
+LIVE_OFF_DEG = 30.0
+LIVE_MAX_MS = 8.0
+HAND_NM = 1.5           # hand torque against the plan (his own steering is 1.9 Nm at the median)
+HAND_S = 0.2
 
 
 def wrap(a):
@@ -150,10 +171,14 @@ class Library:
 class TurnPlan:
   """One per drive. step() once per model frame; .ev is a dict to log when something happened on this frame."""
 
-  def __init__(self, lib=None, skip=None, handover=True):
+  def __init__(self, lib=None, skip=None, handover=True, steer=False):
     self.lib = lib
     self.skip = skip
     self.handover = handover
+    self.steer = steer      # may a plan go live at all
+    self.live = False       # is this plan the one steering
+    self.cmd = None         # what to send this frame (1/m, left negative): set only while live
+    self.hand_t = None
     self.state = "idle"     # idle, armed, run, done (waiting for the turn request to clear)
     self.t = None
     self.d = 0.             # odometer, m
@@ -185,7 +210,7 @@ class TurnPlan:
     p = (np.array([self.x, self.y]) - pc) @ R.T + gc
     return p, self.h + rot, float(np.sqrt((e ** 2).mean()))
 
-  def _start(self, t, side, v):
+  def _start(self, t, side, v, signal=None):
     self.d0, self.h0, self.side, self.t0 = self.d, self.h, side, t
     self.w, self.go, self.quit_t = 1., False, None
     at = self.place() if self.lib is not None else None
@@ -195,6 +220,18 @@ class TurnPlan:
       self.ev = dict(e="no_line" if at is not None else "no_place", side=side, v=round(v, 2))
       return
     self.rms = at[2]
+    why = None
+    if signal is not None and signal != side:
+      why = "no_signal"
+    elif v >= LIVE_START_MS:
+      why = "rolling"
+    elif self.plan["n"] < LIVE_MIN_PASSES or self.plan["drives"] < LIVE_MIN_DRIVES:
+      why = "few"
+    elif self.rms > LIVE_FIT_M:
+      why = "fit"
+    elif self.plan["ahead"] > LIVE_AHEAD_M:
+      why = "far"
+    self.live, self.shadow_why, self.hand_t = bool(self.steer and why is None), why, None
     h = self.plan["h"]
     self.q = np.arange(len(h)) * self.lib.ds
     self.sm = np.convolve(np.pad(h, 3, "edge"), np.ones(7) / 7, "valid")
@@ -202,12 +239,16 @@ class TurnPlan:
     self.state = "run"
     self.ev = dict(e="start", side=side, v=round(v, 2), n=self.plan["n"], drives=self.plan["drives"],
                    ahead=round(self.plan["ahead"], 1), off=round(self.plan["off"], 1),
-                   tot=round(math.degrees(self.plan["tot"])), others=self.plan["others"], fit=round(self.rms, 2))
+                   tot=round(math.degrees(self.plan["tot"])), others=self.plan["others"], fit=round(self.rms, 2),
+                   live=self.live, shadow=self.shadow_why)
 
-  def step(self, t, v, lat, lon, bearing_deg, fix, side, model_curv, lat_delay):
+  def step(self, t, v, lat, lon, bearing_deg, fix, side, model_curv, lat_delay, torque=0., signal=None):
     """side: +1 a left is asked for, -1 a right, 0 none. model_curv: the camera's own command (left negative).
-    Returns the curvature the plan would ask for, or None when it has nothing to say."""
+    torque: his hand on the wheel, Nm, left positive. signal: his turn signal, +1 left, -1 right, 0 off (None: not
+    looked at). Returns the curvature the plan would ask for, or None when it
+    has nothing to say; self.cmd is that same number only while the plan is live, else None."""
     self.ev = None
+    self.cmd = None
     dt = 0. if self.t is None else min(max(t - self.t, 0.), .1)
     self.t = t
     if fix:
@@ -229,7 +270,7 @@ class TurnPlan:
     if self.state == "done":
       return None
     if self.state == "run" and v < MOVE_MS and abs(self.h - self.h0) < math.radians(QUIT_DEG) and self.w >= 1.:
-      self.state = "armed"      # stopped before the turn: plan again from here when it moves
+      self.state, self.live = "armed", False      # stopped before the turn: plan again from here when it moves
       self.ev = dict(e="stopped", d=round(self.d - self.d0, 1))
       return None
     if self.state in ("idle", "armed", "wait"):
@@ -240,7 +281,7 @@ class TurnPlan:
         return None
       if self.state == "wait":
         return None
-      self._start(t, side, v)
+      self._start(t, side, v, signal)
       if self.state != "run":
         return None
     d = self.d - self.d0
@@ -262,24 +303,37 @@ class TurnPlan:
         self.w, why = 0., "dropped"
     else:
       self.quit_t = None
+    if self.live:
+      if torque * c > 0 and abs(torque) >= HAND_NM:     # left is a positive torque and a negative curvature
+        self.hand_t = t if self.hand_t is None else self.hand_t
+        if t - self.hand_t >= HAND_S:
+          self.w, why = 0., "hand"
+      else:
+        self.hand_t = None
+      if abs(float(np.interp(d, self.q, self.sm)) - a) > math.radians(LIVE_OFF_DEG):
+        self.w, why = 0., "off_line"
+      if v > LIVE_MAX_MS:
+        self.w, why = 0., "fast"
     self.out = self.w * c + (1 - self.w) * model_curv
     self.last = (round(d, 2), round(math.degrees(a), 1), round(c, 4), round(self.w, 2))
     if self.w <= 0.:
       self.state = "done"
-      self.ev = dict(e="end", why=why, d=round(d, 1), a=round(math.degrees(a), 1), s=round(t - self.t0, 1))
-      self.out = None
+      self.ev = dict(e="end", why=why, d=round(d, 1), a=round(math.degrees(a), 1), s=round(t - self.t0, 1), live=self.live)
+      self.out, self.live = None, False
       return None
+    if self.live:
+      self.cmd = self.out
     return self.out
 
 
-class TurnPlanShadow:
-  """modeld's side of it. Logs, steers nothing."""
+class TurnPlanner:
+  """modeld's side of it: frame() returns the curvature to send while a plan is live, else None. Logs every plan."""
 
-  def __init__(self, lib_path=LIB_PATH, log_path=LOG_PATH, off_path=OFF_PATH, clock=time.monotonic, wall=time.time,
-               threads=True):
+  def __init__(self, lib_path=LIB_PATH, log_path=LOG_PATH, off_path=OFF_PATH, steer_off_path=STEER_OFF_PATH,
+               clock=time.monotonic, wall=time.time, threads=True):
     self.log_path, self.clock, self.wall = log_path, clock, wall
-    self.plan = TurnPlan(None)
     self.off = os.path.exists(off_path)
+    self.plan = TurnPlan(None, steer=not self.off and not os.path.exists(steer_off_path))
     self.errors = 0
     self.frames, self.f_t0 = [], None
     self.slowest = 0.
@@ -322,15 +376,17 @@ class TurnPlanShadow:
     except queue.Full:
       pass
 
-  def frame(self, v, gps, side, model_curv, lat_delay, pressed=False):
-    """gps: the gpsLocationSP message (or None when it is stale). side: +1 a left is asked for, -1 a right, 0 none."""
+  def frame(self, v, gps, side, model_curv, lat_delay, torque=0., lat_active=False, signal=0):
+    """gps: the gpsLocationSP message (or None when it is stale). side: +1 a left is asked for, -1 a right, 0 none.
+    Returns the curvature modeld should send this frame, or None to leave the camera's alone. Never raises."""
     if self.off or self.errors > 3:
-      return
+      return None
     try:
       t = self.clock()
       fix = bool(gps is not None and getattr(gps, "hasFix", False) and getattr(gps, "fused", False))
       lat, lon, brg = (float(gps.latitude), float(gps.longitude), float(gps.bearingDeg)) if fix else (0., 0., 0.)
-      out = self.plan.step(t, float(v), lat, lon, brg, fix, int(side), float(model_curv), float(lat_delay))
+      out = self.plan.step(t, float(v), lat, lon, brg, fix, int(side), float(model_curv), float(lat_delay), float(torque), int(signal))
+      cmd = self.plan.cmd
       ev = self.plan.ev
       if ev is not None:
         if ev["e"] == "start":
@@ -339,10 +395,18 @@ class TurnPlanShadow:
         self._put(dict(k="ev", wall=round(self.wall(), 1), t=round(t, 2), ms=round(self.slowest * 1000, 1), **ev))
       if out is not None and self.f_t0 is not None and len(self.frames) < 1200:
         d, a, c, w = self.plan.last
-        self.frames.append([round(t - self.f_t0, 2), d, a, c, w, round(float(model_curv), 4), round(float(v), 2), int(bool(pressed))])
+        self.frames.append([round(t - self.f_t0, 2), d, a, c, w, round(float(model_curv), 4), round(float(v), 2), round(float(torque), 2),
+                            int(bool(lat_active)), int(cmd is not None and bool(lat_active))])
       if ev is not None and ev["e"] in ("end", "stopped") and self.frames:
         self._put(dict(k="f", t0=round(self.f_t0, 2), f=self.frames))
         self.frames = []
       self.slowest = max(self.slowest, self.clock() - t)
+      if cmd is None or not lat_active or not math.isfinite(cmd) or abs(cmd) > CURV_MAX:
+        return None
+      return float(cmd)
     except Exception:
       self.errors += 1
+      return None
+
+
+TurnPlanShadow = TurnPlanner   # its name while it only logged (Dec 28)
