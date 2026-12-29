@@ -35,7 +35,8 @@ MAX_DECISIONS_BYTES = 20 * 1024 * 1024
 
 class TurnRelease:
   def __init__(self, gates=None, log_path=LOG_PATH, decisions_path=DECISIONS_PATH, off_flag=OFF_FLAG,
-               clock=time.monotonic, wall=time.time):
+               clock=time.monotonic, wall=time.time, offload=None):
+    self.offload = offload        # canopy/offload.py: the log files are written on its thread
     self.log_path = log_path
     self.decisions_path = decisions_path
     self.off_flag = off_flag
@@ -74,7 +75,7 @@ class TurnRelease:
       # a press right after a release means the release was wrong
       if self.reengaged_at is not None:
         if self.press_since is not None and now - self.press_since >= HOLD_S and self.press_since - self.reengaged_at <= REFIGHT_S and not turn_context and abs(steering_angle_deg - self.reengage_angle) >= REFIGHT_DEG and self.last_live_episode is not None:
-          self._demote(self.last_live_episode, "refight")
+          self._later(self._demote, self.last_live_episode, "refight")
           self.reengaged_at = None
         elif now - self.reengaged_at > REFIGHT_S + HOLD_S:
           self.reengaged_at = None
@@ -126,7 +127,7 @@ class TurnRelease:
 
         if (self.quiet_since is not None and now - self.quiet_since >= QUIET_S) or \
            now - ep["t0"] >= MAX_EPISODE_S or mph >= MAX_MPH + 6:
-          self._finish(ep, now)
+          self._later(self._finish, ep, now)
           if ep["live"] and not steering_pressed:
             # only a quiet hand-back is checked for a refight: a speed or time end while he
             # still holds the wheel is his turn running on, not the car fighting him
@@ -142,6 +143,12 @@ class TurnRelease:
     except Exception:
       self._last_now = None
       return False
+
+  def _later(self, fn, *args):
+    if self.offload is not None:
+      self.offload.submit(fn, *args)
+    else:
+      fn(*args)
 
   def _is_live(self, mph, conf):
     try:

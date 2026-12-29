@@ -68,12 +68,12 @@ Boost on/off, turn phase changes, the return's start/done/timeout and faults go 
 assist_torque.jsonl is left as it was.
 """
 import collections
-import json
 import math
 import os
 import time
 
 from openpilot.sunnypilot.canopy import turn_phase
+from openpilot.sunnypilot.canopy.offload import append_line
 
 FEATURE = "boost"
 CFG_PATH = "/data/canopy/boost_level"
@@ -94,6 +94,7 @@ GRANT_S = 0.1
 PUSH_S = 0.15          # a push held this long ends Boost for the turn
 PUSH_NM = 1.25         # driver torque against the turn over this is a push (resting hand held 0.15 s: p99 1.12)
 READ_S = 0.2           # level and latch files are re-read this often
+BG_STALE_S = 1.0       # read by the offload thread: this old at most, else stock (a busy disk takes 0.3 s)
 RETURN_S = 4.0         # the return phase grants for at most this long per turn
 RETURN_LAG_DEG = 3.0   # the wheel further round than the command by more than this: still lagging
 RETURN_MIN_DEG = 10.0  # the wheel this close to centre: the return is done
@@ -206,7 +207,10 @@ def expire_grant(boost, now: float | None = None) -> None:
 
 class Boost:
   def __init__(self, cfg_path=CFG_PATH, log_path=LOG_PATH, target=None, latch_path=LATCH_PATH,
-               legacy_cfg_path=LEGACY_CFG_PATH, phase_path=turn_phase.PATH, clock=time.monotonic):
+               legacy_cfg_path=LEGACY_CFG_PATH, phase_path=turn_phase.PATH, clock=time.monotonic, offload=None):
+    self.offload = offload        # canopy/offload.py: all disk work on its thread, none in card's loop
+    self.snap = None              # (level, file_latched, read at), replaced whole by that thread
+    self.stale_s = READ_S if offload is None else BG_STALE_S
     self.cfg_path = cfg_path
     self.legacy_cfg_path = legacy_cfg_path
     self.latch_path = latch_path
@@ -245,6 +249,8 @@ class Boost:
     self.fault_logged_at = None
     self.wheel = collections.deque(maxlen=max(1, int(round(PANDA_WINDOW_S / DT))))
     self.target = _nissan_params() if target is None else target
+    if offload is not None:
+      offload.every(READ_S, self._refresh)
 
   # ---- inputs ----
 
@@ -273,7 +279,17 @@ class Boost:
     except Exception:
       pass
 
+  def _refresh(self) -> None:
+    """On the offload thread. The time is from before the read, so a slow disk makes it older, never fresher."""
+    at = self.clock()
+    self.snap = (read_level(self.cfg_path, self.legacy_cfg_path), self._latch_fresh(), at)
+
   def _read_files(self, now: float) -> None:
+    if self.offload is not None:
+      snap = self.snap
+      if snap is not None:
+        self.level, self.file_latched, self.read_at = snap
+      return
     if self.read_at is not None and 0.0 <= now - self.read_at < READ_S:
       return
     self.read_at = None
@@ -282,22 +298,18 @@ class Boost:
     self.read_at = now
 
   def _log(self, rec: dict) -> None:
-    try:
-      parent = os.path.dirname(self.log_path)
-      if parent:
-        os.makedirs(parent, exist_ok=True)
-      rec = {"t": round(time.time(), 3), **rec}
-      with open(self.log_path, "a", encoding="utf-8") as f:
-        f.write(json.dumps(rec, separators=(",", ":")) + "\n")
-    except Exception:
-      pass
+    rec = {"t": round(time.time(), 3), **rec}
+    if self.offload is not None:
+      self.offload.submit(append_line, self.log_path, rec)
+    else:
+      append_line(self.log_path, rec)
 
   # ---- the grant ----
 
   def _judge(self, CS, lat_active: bool, now: float, cmd) -> tuple[str | None, dict | None]:
     """(None, phase record) when Boost is earned this frame, else (the first reason it is not, record or None)."""
     self.path = None
-    if not (self.read_at is not None and 0.0 <= now - self.read_at <= READ_S):
+    if not (self.read_at is not None and 0.0 <= now - self.read_at <= self.stale_s):
       return "stale", None
     if self.level <= LEVEL_MIN:
       return "level", None
@@ -466,7 +478,10 @@ class Boost:
     self._log({"event": "fault_latch", "why": why, "level": self.level, "nm": level_to_nm(self.level),
                "v": round(float(CS.vEgo), 2)})
     self.latched = True
-    self._write_latch()
+    if self.offload is not None:
+      self.offload.submit(self._write_latch)
+    else:
+      self._write_latch()
 
   def _faults(self, CS, lat_active: bool, applied: bool, now: float) -> None:
     """Count steerFaultTemporary only when it starts under real Boost (see the module doc); latch on a long one or a

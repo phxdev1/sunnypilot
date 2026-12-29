@@ -39,6 +39,11 @@ try:
 except Exception:
   TurnExit = None
 
+try:
+  from openpilot.sunnypilot.canopy.offload import Offload
+except Exception:
+  Offload = None
+
 REPLAY = "REPLAY" in os.environ
 
 EventName = log.OnroadEvent.EventName
@@ -139,11 +144,15 @@ class Car:
     self.leaf_bsm = LeafBlindspot() if self.CP.carFingerprint in ("NISSAN_LEAF", "NISSAN_LEAF_IC") else None
 
     # Canopy Boost: extra Leaf torque into a known slow turn, stock otherwise (canopy/boost.py)
-    self.boost = Boost() if Boost is not None and self.CP.brand == "nissan" else None
+    # every file these three read or write is touched on one helper thread, never in this 100 Hz loop (canopy/offload.py)
+    offload = Offload() if Offload is not None and self.CP.brand == "nissan" else None
+    self.boost = Boost(offload=offload) if Boost is not None and self.CP.brand == "nissan" else None
     # Canopy turn model: a learned lead on the angle and a narrower Boost, off unless /data/canopy/turn_model_on
-    self.turn_model = TurnModel() if TurnModel is not None and self.boost is not None else None
+    self.turn_model = TurnModel(offload=offload) if TurnModel is not None and self.boost is not None else None
     # Canopy turn exit: let go before a strong hand faults the EPS, and start unwinding in time (canopy/turn_exit.py)
-    self.turn_exit = TurnExit() if TurnExit is not None and self.CP.brand == "nissan" else None
+    self.turn_exit = TurnExit(offload=offload) if TurnExit is not None and self.CP.brand == "nissan" else None
+    if offload is not None:
+      offload.start()
 
     self.CP.alternativeExperience = 0
     # mads

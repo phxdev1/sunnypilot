@@ -49,7 +49,8 @@ class ControlsExt(ModelStateBase):
 
   def get_params_sp(self, sm: messaging.SubMaster) -> None:
     if time.monotonic() - self._param_update_time > PARAMS_UPDATE_PERIOD:
-      self.blinker_pause_lateral.get_params()
+      if getattr(self, "offload", None) is None:   # else read on the helper thread (canopy/offload.py)
+        self.blinker_pause_lateral.get_params()
 
       if self.CP.lateralTuning.which() == 'torque':
         self.lat_delay = get_lat_delay(self.params, sm["lateralDelay"].lateralDelay)

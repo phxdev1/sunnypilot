@@ -22,7 +22,12 @@ from openpilot.selfdrive.controls.lib.longcontrol import LongControl
 from openpilot.selfdrive.modeld.modeld import LAT_SMOOTH_SECONDS
 from openpilot.selfdrive.locationd.helpers import PoseCalibrator, Pose
 
-from openpilot.sunnypilot.selfdrive.controls.controlsd_ext import ControlsExt
+from openpilot.sunnypilot.selfdrive.controls.controlsd_ext import ControlsExt, PARAMS_UPDATE_PERIOD
+
+try:
+  from openpilot.sunnypilot.canopy.offload import Offload
+except Exception:
+  Offload = None
 
 try:
   from openpilot.sunnypilot.canopy.turn_release import TurnRelease
@@ -78,8 +83,13 @@ class Controls(ControlsExt):
     elif self.CP.lateralTuning.which() == 'torque':
       self.LaC = LatControlTorque(self.CP, self.CP_SP, self.CI, DT_CTRL)
 
+    # settings and log files on a helper thread, never in this 100 Hz loop (canopy/offload.py)
+    self.offload = Offload() if Offload is not None else None
     self.LaC = ControlsExt.initialize_lateral_control(self, self.LaC, self.CI, DT_CTRL)
-    self.turn_release = TurnRelease() if TurnRelease is not None else None
+    self.turn_release = TurnRelease(offload=self.offload) if TurnRelease is not None else None
+    if self.offload is not None:
+      self.offload.every(PARAMS_UPDATE_PERIOD, self.blinker_pause_lateral.get_params)
+      self.offload.start()
 
   def update(self):
     self.sm.update(15)

@@ -39,6 +39,7 @@ MPH_TO_MS = 0.44704
 LEAD_MAX_DEG = 20.0      # hard ceiling on the lead whatever the weights say
 STEP_FRAMES = 5          # card runs at 100 Hz; the law at 20 Hz
 DT = 0.05
+BG_STALE_S = 3.0         # files read by the offload thread: this old at most, else stock
 STALE_S = 0.2            # the command history must be this fresh
 RATE_TAU_S = 0.15        # command rate smoothing
 FAULT_MIN_MS = 2.0       # Boost's: a fault under this speed is a start-up fault, not ours
@@ -153,9 +154,11 @@ def enabled(path: str = ENABLE_PATH) -> bool:
 
 
 class TurnModel:
-  def __init__(self, weights_path=WEIGHTS_PATH, enable_path=ENABLE_PATH, phase_path=turn_phase.PATH, clock=None):
+  def __init__(self, weights_path=WEIGHTS_PATH, enable_path=ENABLE_PATH, phase_path=turn_phase.PATH, clock=None, offload=None):
     import time
     self.clock = time.monotonic if clock is None else clock
+    self.offload = offload       # canopy/offload.py: the files are read on its thread
+    self.snap = None             # (on, weights, read at)
     self.weights_path = weights_path
     self.enable_path = enable_path
     self.phase_path = phase_path
@@ -174,10 +177,24 @@ class TurnModel:
     self.push_since = None
     self.why = "start"
     self.latched = False
+    if offload is not None:
+      offload.every(1.0, self._refresh)
     self.fault_prev = False
     self.applied = 0.0           # the lead the last returned command carried
 
+  def _refresh(self):
+    at = self.clock()
+    on = enabled(self.enable_path)
+    self.snap = (on, load_weights(self.weights_path) if on else None, at)
+
   def _read(self, now):
+    if self.offload is not None:
+      snap = self.snap
+      if snap is None or not (0.0 <= now - snap[2] <= BG_STALE_S):
+        self.on, self.w = False, None      # not read lately: stock
+      else:
+        self.on, self.w, self.read_at = snap
+      return
     if self.read_at is not None and 0.0 <= now - self.read_at < 1.0:
       return
     self.read_at = now

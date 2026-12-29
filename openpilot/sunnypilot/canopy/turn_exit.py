@@ -17,7 +17,6 @@ wheel and speed.
 
 Any doubt or error passes the CarControl through unchanged. Off when OFF_YIELD / OFF_UNWIND exist (read once a second).
 """
-import json
 import math
 import os
 import time
@@ -25,6 +24,7 @@ import time
 import numpy as np
 
 from openpilot.sunnypilot.canopy import turn_phase
+from openpilot.sunnypilot.canopy.offload import append_line
 from openpilot.sunnypilot.canopy.steer_ratio import ANG, FRAC
 
 OFF_YIELD = "/data/canopy/hand_yield_off"
@@ -129,18 +129,26 @@ class Unwind:
 
 
 class TurnExit:
-  def __init__(self, phase_path=turn_phase.PATH, off_yield=OFF_YIELD, off_unwind=OFF_UNWIND, log_path=LOG_PATH, clock=time.monotonic):
+  def __init__(self, phase_path=turn_phase.PATH, off_yield=OFF_YIELD, off_unwind=OFF_UNWIND, log_path=LOG_PATH, clock=time.monotonic, offload=None):
+    self.offload = offload
+    if offload is not None:
+      offload.every(1.0, self._refresh)      # canopy/offload.py: no disk in card's loop
     self.hand, self.unwind = HandYield(), Unwind(phase_path)
     self.off_yield, self.off_unwind, self.log_path, self.clock = off_yield, off_unwind, log_path, clock
     self.read_at = None
     self.yield_on = self.unwind_on = False
     self.was = (False, False)
 
+  def _refresh(self):
+    self.yield_on, self.unwind_on = not os.path.exists(self.off_yield), not os.path.exists(self.off_unwind)
+
   def _read(self, now):
+    if self.offload is not None:
+      return
     if self.read_at is not None and 0.0 <= now - self.read_at < 1.0:
       return
     self.read_at = now
-    self.yield_on, self.unwind_on = not os.path.exists(self.off_yield), not os.path.exists(self.off_unwind)
+    self._refresh()
 
   def _log(self, CS, cmd, out, yielding):
     held = out != cmd
@@ -148,10 +156,13 @@ class TurnExit:
       return
     self.was = (yielding, held)
     try:
-      with open(self.log_path, "a", encoding="utf-8") as f:
-        f.write(json.dumps({"t": round(time.time(), 3), "yield": yielding, "hold": held, "cmd": round(cmd, 1), "out": round(out, 1),
-                            "angle": round(float(CS.steeringAngleDeg), 1), "tq": round(float(CS.steeringTorque), 2), "v": round(float(CS.vEgo), 2),
-                            "heading": round(self.unwind.heading, 1), "target": round(self.unwind.target, 1)}, separators=(",", ":")) + "\n")
+      rec = {"t": round(time.time(), 3), "yield": yielding, "hold": held, "cmd": round(cmd, 1), "out": round(out, 1),
+             "angle": round(float(CS.steeringAngleDeg), 1), "tq": round(float(CS.steeringTorque), 2), "v": round(float(CS.vEgo), 2),
+             "heading": round(self.unwind.heading, 1), "target": round(self.unwind.target, 1)}
+      if self.offload is not None:
+        self.offload.submit(append_line, self.log_path, rec)
+      else:
+        append_line(self.log_path, rec)
     except Exception:
       pass
 
