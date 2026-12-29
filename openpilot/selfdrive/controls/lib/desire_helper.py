@@ -9,6 +9,7 @@ from openpilot.sunnypilot.canopy import params_file
 from openpilot.sunnypilot.canopy.bsm_abort import BsmAbortWindow, side_occupied
 from openpilot.sunnypilot.canopy.closure_move import ClosureMove, LanePosition
 from openpilot.sunnypilot.canopy.lc_announce import LaneChangeAnnounce, GO, CANCEL
+from openpilot.sunnypilot.canopy import merge_v2 as mv2
 from openpilot.sunnypilot.canopy.route_turn import RouteTurn
 from openpilot.sunnypilot.canopy.turn_finish import TurnFinish
 from openpilot.sunnypilot.canopy.turn_geometry import TurnGeometry
@@ -139,6 +140,127 @@ class DesireHelper:
       self.lc_announce = None
     self._lc_cancelled = False     # Canopy: he cancelled the announced change; nothing restarts under this blinker
     self._lc_wait_dark = False     # Canopy: cancelled with the other blinker; no new change until both are dark
+    # Canopy merge v2, step A (Mark, Dec 29): at 50 mph and up the signal is a held request; zone and clear are checked
+    # every frame, then the go tone, a beat, the move (merge_v2.py). Off with /data/canopy/merge_v2_off. None here, or
+    # any fault inside, is today's rule. Under 50 mph nothing changes.
+    try:
+      self.merge_v2 = mv2.MergeV2(lc=self.lc_announce)
+    except Exception:
+      self.merge_v2 = None
+
+  def _v2_req(self):
+    """The merge v2 request held under this blinker, or None (today's rule runs)."""
+    try:
+      return self.merge_v2.req if self.merge_v2 is not None else None
+    except Exception:
+      return None
+
+  def _v2_end(self, req, phase, why, tone=None):
+    """A merge v2 request settles (cancel, expired, done); the tone unless the why is a quiet one."""
+    try:
+      req.end(phase, why)
+      self.merge_v2.log_phase(req)
+      if tone is not None and why not in mv2.QUIET_WHYS:
+        self.merge_v2.tone(tone)
+    except Exception:
+      pass
+
+  def _v2_off(self):
+    """The blinker episode is over under merge v2: state off and the request dropped."""
+    self.lane_change_state = LaneChangeState.off
+    self.lane_change_direction = LaneChangeDirection.none
+    self.lane_change_timer = 0.0
+    self._intent_go = False
+    try:
+      self.merge_v2.drop()
+    except Exception:
+      pass
+
+  def _v2_pre_frame(self, req, carstate, v_ego, below_speed, left_edge, right_edge, lane_info):
+    """Canopy merge v2 (step A): one preLaneChange frame of a held request at 50 mph and up. Returns None, or whether
+    his nudge chose it when the change starts this frame. Any fault ends the request quietly: nothing starts."""
+    mv = self.merge_v2
+    try:
+      going_left = req.side == "left"
+      self.lane_change_direction = LaneChangeDirection.left if going_left else LaneChangeDirection.right
+      lit = carstate.leftBlinker if going_left else carstate.rightBlinker
+      other = carstate.rightBlinker if going_left else carstate.leftBlinker
+      if below_speed:
+        self._v2_end(req, mv2.CANCEL, "speed")
+        self._v2_off()
+        return None
+      dark = req.blinker(lit, DT_MDL) == "off"
+      if req.settled:
+        if not lit:
+          self._v2_off()   # cancelled, expired or done: the episode ends when his signal is off
+        return None
+      if dark:   # his signal off after a hold (a tap's dark carries the request)
+        self._lc_cancelled = True
+        self._v2_end(req, mv2.CANCEL, "blinker_off", tone="cancel")
+        self._v2_off()
+        return None
+      torque_applied = carstate.steeringPressed and \
+                       ((carstate.steeringTorque > 0) if going_left else (carstate.steeringTorque < 0))
+      torque_against = carstate.steeringPressed and \
+                       ((carstate.steeringTorque < 0) if going_left else (carstate.steeringTorque > 0))
+      blindspot_detected = side_occupied(going_left, carstate.leftBlindspot, carstate.rightBlindspot)
+      if blindspot_detected and not self._bsm_blocked:
+        cloudlog.event("canopy_bsm", phase="blocked", side=req.side, mph=round(v_ego * CV.MS_TO_MPH), nudge=bool(torque_applied))
+      self._bsm_blocked = bool(blindspot_detected)
+      edge_detected = bool(left_edge if going_left else right_edge)
+      self.alc.update_lane_change(blindspot_detected, edge_detected, carstate.brakePressed, torque_applied)  # the stock alerts
+      if mv.hand.update(going_left, lane_info):
+        # he crossed the line himself before the car's move: done, quietly, never a second lane
+        self._v2_end(req, mv2.DONE, "by_hand")
+        cloudlog.event("canopy_lane_change", phase="cancel", side=req.side, why="by_hand", t=0.0, mph=round(v_ego * CV.MS_TO_MPH))
+        return None
+      cancel_why = "opposite_blinker" if other else "torque_against" if torque_against else \
+                   "brake" if carstate.brakePressed else "nav_swipe" if mv.nav_cancel() else None
+      if other:
+        self._lc_wait_dark = True   # the other side's signal is his "no", not a new change
+      act = req.frame(DT_MDL, zone_why=mv.zone_why(req.side, edge_detected, self._route_ahead_m(), v_ego, req.beat_s),
+                      clear_why=mv.clear_why(req.side, carstate), cancel_why=cancel_why, nudge=bool(torque_applied))
+      mv.log_phase(req)
+      if act == "tone":
+        mv.tone("go")
+      elif act in ("start", "start_now"):
+        if act == "start_now":
+          mv.tone("go")
+        mv._event("go", req, nudge=bool(torque_applied), lit_s=round(req.lit_s, 2))
+        return bool(torque_applied)
+      elif act == "beat_abort":
+        mv.tone("cancel")
+      elif act == "cancel":
+        self._lc_cancelled = True
+        if req.why not in mv2.QUIET_WHYS:
+          mv.tone("cancel")
+      elif act == "expire":
+        mv.tone("expired")
+      return None
+    except Exception:
+      try:
+        req.end(mv2.CANCEL, "error")
+      except Exception:
+        pass
+      return None
+
+  def _route_ahead_m(self):
+    """Metres to the route's next maneuver (route_turn.ahead), or None without a usable route. Never raises."""
+    try:
+      a = self.route_turn.ahead() if self.route_turn is not None else None
+      return None if not a else a.get("next_m")
+    except Exception:
+      return None
+
+  def _start_change(self, carstate, v_ego, torque_applied, nudge_band):
+    self.lane_change_state = LaneChangeState.laneChangeStarting
+    self.lane_change_timer = 0.0
+    self.bsm_window.reset()
+    if self.lane_change_direction == LaneChangeDirection.right:
+      self._right_bs_seen = bool(carstate.rightBlindspot)
+      cloudlog.event("canopy_right_change", phase="start", bs_right=bool(carstate.rightBlindspot),
+                     bs_left=bool(carstate.leftBlindspot), mph=round(v_ego * CV.MS_TO_MPH), nudge=bool(torque_applied),
+                     hold=self.hold_changes, surface=bool(nudge_band))
 
   def _announce(self):
     """lc_announce when it is on (no /data/canopy/lc_announce_off), else None: the old start, no pause."""
@@ -203,6 +325,8 @@ class DesireHelper:
       except Exception:
         pass
     self._read_hold_side()
+    if self.merge_v2 is not None:
+      self.merge_v2.observe_far(far)   # merge v2 zone: the far lane lines (never raises)
     self.alc.update_params()
     self.alc.bsm_ok = self.enable_bsm and carstate.canValid
     self.lane_turn_controller.update_params()
@@ -220,6 +344,11 @@ class DesireHelper:
     if not lateral_active or self.lane_change_timer > LANE_CHANGE_TIME_MAX or self.alc.lane_change_set_timer == AutoLaneChangeMode.OFF:
       if self.lc_announce is not None:
         self.lc_announce.cancel("not_active", quiet=True)
+      req = self._v2_req()
+      if req is not None:
+        if not req.settled:
+          self._v2_end(req, mv2.CANCEL, "not_active")
+        self.merge_v2.drop()
       self.lane_change_state = LaneChangeState.off
       self.lane_change_direction = LaneChangeDirection.none
       self.lane_change_timer = 0.0
@@ -227,6 +356,8 @@ class DesireHelper:
     else:
       if self.lane_change_state == LaneChangeState.off:
         self.hold_changes = 0
+        if self._v2_req() is not None:
+          self.merge_v2.drop()
       if not (carstate.leftBlinker or carstate.rightBlinker):
         self._lc_wait_dark = False
       if self.lane_change_state == LaneChangeState.off and one_blinker and not self.prev_one_blinker and not below_lane_change_speed \
@@ -242,6 +373,14 @@ class DesireHelper:
         self._lc_cancelled = False
         if self.lc_announce is not None:
           self.lc_announce.on_blinker()
+        if self.merge_v2 is not None and not nudge_band:
+          # Canopy merge v2 (step A): at 50 mph and up the signal is a held request (merge_v2.py); off = today's rule
+          try:
+            if self.merge_v2.enabled():
+              side = "left" if carstate.leftBlinker else "right"
+              self.merge_v2.ask(side, self._change_reason(side), round(v_ego * CV.MS_TO_MPH))
+          except Exception:
+            self.merge_v2.req = None
         if self.blinker_intent is not None and nudge_band:
           try:
             side = "left" if carstate.leftBlinker else "right"
@@ -249,6 +388,13 @@ class DesireHelper:
             self._intent_go = bool(record["act"])
           except Exception:
             self._intent_go = False
+
+      elif self.lane_change_state == LaneChangeState.preLaneChange and self._v2_req() is not None:
+        # Canopy merge v2 (step A, 50 mph and up): the held request's frame; today's rule below does not run
+        nudge = self._v2_pre_frame(self._v2_req(), carstate, v_ego, below_lane_change_speed, left_edge_detected,
+                                   right_edge_detected, lane_info)
+        if nudge is not None:
+          self._start_change(carstate, v_ego, nudge, nudge_band)
 
       elif self.lane_change_state == LaneChangeState.preLaneChange:
         lc = self._announce()
@@ -346,14 +492,7 @@ class DesireHelper:
           else:
             lc.begin(side, self._change_reason(side), round(v_ego * CV.MS_TO_MPH))
         if start:
-          self.lane_change_state = LaneChangeState.laneChangeStarting
-          self.lane_change_timer = 0.0
-          self.bsm_window.reset()
-          if self.lane_change_direction == LaneChangeDirection.right:
-            self._right_bs_seen = bool(carstate.rightBlindspot)
-            cloudlog.event("canopy_right_change", phase="start", bs_right=bool(carstate.rightBlindspot),
-                           bs_left=bool(carstate.leftBlindspot), mph=round(v_ego * CV.MS_TO_MPH), nudge=bool(torque_applied),
-                           hold=self.hold_changes, surface=bool(nudge_band))
+          self._start_change(carstate, v_ego, torque_applied, nudge_band)
 
       elif self.lane_change_state == LaneChangeState.laneChangeStarting:
         self.lane_change_timer += DT_MDL
@@ -373,11 +512,25 @@ class DesireHelper:
                           abortable and not hand_steer
         if not going_left and carstate.rightBlindspot:
           self._right_bs_seen = True
+        # Canopy merge v2 (step A): clear stays live through the move. Not clear before the line (the window above):
+        # back to the lane with the cancel tone, the request still held. His brake there cancels it. Past the line
+        # the change finishes. The blind spot latch below (_bsm_cancelled) is today's rule and does not run here.
+        req = self._v2_req()
+        v2 = req if (req is not None and req.phase == mv2.MOVING) else None
+        v2_abort = v2_brake = False
+        v2_why = None
+        if v2 is not None:
+          blindspot_ahead = False
+          if abortable and not hand_steer:
+            v2_why = self.merge_v2.clear_why(v2.side, carstate)
+            v2_abort = v2_why is not None
+            v2_brake = bool(carstate.brakePressed)
 
         slowed_to_turn = v_ego < LANE_CHANGE_ABORT_SPEED or (nudge_band and abs(carstate.steeringAngleDeg) > TURN_ANGLE_DEG)
-        if opposite_blinker or torque_against or blindspot_ahead or slowed_to_turn:
+        if opposite_blinker or torque_against or blindspot_ahead or slowed_to_turn or v2_abort or v2_brake:
           reason = "opposite_blinker" if opposite_blinker else \
-                   "torque_against" if torque_against else "blindspot" if blindspot_ahead else "slowed_to_turn"
+                   "torque_against" if torque_against else "blindspot" if blindspot_ahead else \
+                   "slowed_to_turn" if slowed_to_turn else "brake" if v2_brake else v2_why
           if self.closure is not None:
             try:
               self.closure.on_cancel("left" if going_left else "right", reason)
@@ -399,13 +552,28 @@ class DesireHelper:
             self._bsm_cancelled = True
             self._bsm_blocked = True
             self.lane_change_state = LaneChangeState.preLaneChange
+          elif v2 is not None and v2_abort and not (opposite_blinker or torque_against or slowed_to_turn or v2_brake):
+            # merge v2: back to the lane, the cancel tone, the request waits again for clear
+            try:
+              v2.aborted(v2_why)
+              self.merge_v2.log_phase(v2)
+              self.merge_v2.tone("cancel")
+              cloudlog.event("canopy_merge_v2", action="abort", side=v2.side, why=v2_why, t=round(self.lane_change_timer, 2),
+                             gap=self.bsm_window.last_gap, mph=round(v_ego * CV.MS_TO_MPH))
+            except Exception:
+              pass
+            self.lane_change_state = LaneChangeState.preLaneChange
           else:
+            if v2 is not None:
+              self._v2_end(v2, mv2.CANCEL, reason, tone="cancel")
             self.lane_change_state = LaneChangeState.off
             self.lane_change_direction = LaneChangeDirection.none
           self.lane_change_timer = 0.0
 
         elif lane_change_prob < 0.02 and self.lane_change_timer >= LANE_CHANGE_START_TIME:
           self._intent_go = False
+          if v2 is not None:
+            self._v2_end(v2, mv2.DONE, None)
           if self.closure is not None:
             try:
               self.closure.on_done("left" if going_left else "right")
@@ -422,6 +590,11 @@ class DesireHelper:
               # Canopy: still short of the route's exit lane, blinker held: allow one more, after a settle
               self.alc.prev_lane_change = False
               self.alc.lane_change_wait_timer = -HOLD_SETTLE_TIME
+              if v2 is not None:
+                try:   # merge v2: the hold's next change is a fresh request (zone and clear, tone, beat)
+                  self.merge_v2.ask("right", "hold", round(v_ego * CV.MS_TO_MPH))
+                except Exception:
+                  self.merge_v2.req = None
           else:
             self.lane_change_state = LaneChangeState.off
             self.lane_change_direction = LaneChangeDirection.none
@@ -491,6 +664,14 @@ class DesireHelper:
     if self.lc_announce is not None:
       try:
         self.lc_announce.tick()
+      except Exception:
+        pass
+    if self.merge_v2 is not None:
+      try:   # merge v2: the record for Nav (/hud "merge"), 4 Hz
+        changing = None
+        if self.lane_change_state in (LaneChangeState.laneChangeStarting, LaneChangeState.laneChangeFinishing):
+          changing = "left" if self.lane_change_direction == LaneChangeDirection.left else "right"
+        self.merge_v2.publish(carstate, changing)
       except Exception:
         pass
     self.alc.update_state()

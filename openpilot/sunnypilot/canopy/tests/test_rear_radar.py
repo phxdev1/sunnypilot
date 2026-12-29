@@ -145,7 +145,10 @@ def test_moved_tells_when_the_list_is_worth_sending():
 def test_nothing_that_steers_imports_it():
   import pathlib
   root = pathlib.Path(rr.__file__).resolve().parents[2]
-  users = [p for p in root.rglob("*.py") if "rear_radar" in p.read_text(errors="ignore") and "/tests/" not in str(p)]
+  # Dec 29: the merge clear check reads hudd's tmpfs record of the tracks (merge_plan.read_rear), never this module; the
+  # docstring of merge_plan.py names it, so this checks imports, not mentions.
+  users = [p for p in root.rglob("*.py") if "/tests/" not in str(p) and
+           any(k in p.read_text(errors="ignore") for k in ("import rear_radar", "rear_radar import"))]
   assert {p.name for p in users} <= {"rear_radar.py", "hudd.py"}, users
 
 

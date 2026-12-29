@@ -137,6 +137,9 @@ struct SelfdriveStateSP @0x81c2f05a394cf4af {
     canopyLaneChangeLeft @53;
     canopyLaneChangeRight @54;
     canopyLaneChangeStay @55;
+    canopyMergeGo @56;
+    canopyMergeCancel @57;
+    canopyMergeExpired @58;
   }
 }
 
@@ -412,6 +415,9 @@ struct OnroadEventSP @0xda96579883444c35 {
     canopyLaneChangeRight @49;
     canopyLaneChangeStay @50;
     canopyLaneChangeChime @51;
+    canopyMergeGo @52;
+    canopyMergeCancel @53;
+    canopyMergeExpired @54;
   }
 }
 

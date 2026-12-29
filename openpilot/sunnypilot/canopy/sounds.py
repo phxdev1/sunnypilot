@@ -57,6 +57,12 @@ SLOTS = {
   "lane_change_left": ("canopyLaneChangeLeft", "prompt_single_high.wav"),
   "lane_change_right": ("canopyLaneChangeRight", "prompt_single_high.wav"),
   "lane_change_stay": ("canopyLaneChangeStay", "prompt_single_low.wav"),
+  # Merge v2 (Dec 29, merge_v2.py): three short distinct tones. Go: the beat before the move starts. Cancel: the move
+  # pulled back or his cancel. Expired: the held signal ran out, signal again. Stock fallbacks are three different
+  # stock sounds so they are told apart before any custom file is on the comma.
+  "merge_go": ("canopyMergeGo", "prompt_single_high.wav"),
+  "merge_cancel": ("canopyMergeCancel", "prompt_single_low.wav"),
+  "merge_expired": ("canopyMergeExpired", "refuse.wav"),
 }
 
 

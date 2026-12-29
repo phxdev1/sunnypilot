@@ -25,6 +25,7 @@ def dh(desire_helper_cls):  # noqa: F811
   from openpilot.cereal import log
   d = desire_helper_cls()
   d.route_turn = d.turn_geo = d.turn_phase = d.blinker_intent = None
+  d.merge_v2 = None   # these test the rule before merge v2 (Dec 29): v2 off is exactly that rule (test_merge_v2 covers v2)
   d.alc.update_params = lambda: None
   d.lane_turn_controller.update_params = lambda: None
   d.lane_turn_controller.enabled = False

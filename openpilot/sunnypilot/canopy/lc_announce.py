@@ -190,6 +190,18 @@ class LaneChangeAnnounce:
       self._emit("cancel", TEXT["stay"])
     self._event("cancel", t=round(self.t, 2), quiet=quiet)
 
+  def claim(self):
+    """merge_v2 (Dec 29): one id for its held request, so Nav's swipe on the merge card (POST /lanechange/cancel with
+    that id) cancels it through _nav_cancel as a pause's would be."""
+    self.id += 1
+    self._t_wall0 = self._wall()
+    return self.id
+
+  def sound(self, name, text=""):
+    """A tone outside a pause (merge_v2's merge_go, merge_cancel, merge_expired): plannerd plays the slot once, Nav sees
+    the cue once. The phase is untouched, so nothing shows a countdown."""
+    self._emit(name, text)
+
   def chime(self, side):
     """He started it himself with a nudge: no pause, the chime only."""
     self.side, self.reason, self.why = side, "nudge", None

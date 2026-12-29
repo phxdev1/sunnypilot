@@ -365,6 +365,21 @@ class RouteTurn:
         best = (d, k, self.cum[k] + t * seg)
     return best
 
+  def ahead(self):
+    """{"next_m", "slug", "lane"} of the next maneuver on a usable route from this frame's match, else None. For
+    merge v2's zone (room before the next turn or exit; canopy-merge-plan b644c77f4 wrote it). Never raises."""
+    try:
+      loc = self.located()
+      if loc is None:
+        return None
+      nxt = self.next_step(loc[1])
+      if nxt is None:
+        return None
+      j, step, desire, dist = nxt
+      return {"next_m": round(float(dist), 1), "slug": str(step.get("a", "")), "lane": step.get("lane")}
+    except Exception:
+      return None
+
   def next_step(self, along):
     """(index, step, desire, metres to its point) of the next maneuver not yet released, or None.
     Negative metres: the car is past the point but still inside its release distance."""

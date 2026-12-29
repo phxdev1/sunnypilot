@@ -37,6 +37,7 @@ def dh(desire_helper_cls, tmp_path, logged):  # noqa: F811
   from openpilot.sunnypilot.selfdrive.controls.lib.auto_lane_change import AutoLaneChangeMode
   d = desire_helper_cls()
   d.route_turn = d.turn_geo = d.turn_phase = d.blinker_intent = None
+  d.merge_v2 = None   # these test the rule before merge v2 (Dec 29): v2 off is exactly that rule (test_merge_v2 covers v2)
   d.alc.update_params = lambda: None
   d.alc.lane_change_set_timer = AutoLaneChangeMode.NUDGELESS   # the car's setting: the blinker alone at 50+ mph
   d.enable_bsm = True                                          # the car reads its blind spot (card leaf_bsm)

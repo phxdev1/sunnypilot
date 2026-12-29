@@ -450,6 +450,32 @@ EVENTS_SP: dict[int, dict[str, Alert | AlertCallbackType]] = {
       Priority.MID, VisualAlert.none, AudibleAlertSP.promptSingleHigh, 1.),
   },
 
+  # Canopy merge v2 (Mark, Dec 29, merge_v2.py): the go tone a beat before the move, the cancel tone when the move is
+  # pulled back or he cancels the held signal, the expired tone when a held signal runs out.
+  EventNameSP.canopyMergeGo: {
+    ET.PERMANENT: Alert(
+      "",
+      "",
+      AlertStatus.normal, AlertSize.none,
+      Priority.MID, VisualAlert.none, AudibleAlertSP.canopyMergeGo, 1.),
+  },
+
+  EventNameSP.canopyMergeCancel: {
+    ET.PERMANENT: Alert(
+      "Merge cancelled",
+      "",
+      AlertStatus.normal, AlertSize.small,
+      Priority.MID, VisualAlert.none, AudibleAlertSP.canopyMergeCancel, 2.),
+  },
+
+  EventNameSP.canopyMergeExpired: {
+    ET.PERMANENT: Alert(
+      "Signal expired",
+      "Signal again to merge",
+      AlertStatus.normal, AlertSize.small,
+      Priority.MID, VisualAlert.none, AudibleAlertSP.canopyMergeExpired, 2.),
+  },
+
   EventNameSP.e2eChime: {
     ET.PERMANENT: Alert(
       "",

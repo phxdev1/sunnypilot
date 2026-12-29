@@ -113,6 +113,11 @@ class LongitudinalPlannerSP:
         self.events_sp.add(custom.OnroadEventSP.EventName.canopyLaneChangeStay)
       elif cue is not None and cue[0] == "chime":
         self.events_sp.add(custom.OnroadEventSP.EventName.canopyLaneChangeChime)
+      elif cue is not None and cue[0] in ("merge_go", "merge_cancel", "merge_expired"):
+        # Canopy merge v2 (Dec 29): the three tones, once each, through the same cue file
+        self.events_sp.add({"merge_go": custom.OnroadEventSP.EventName.canopyMergeGo,
+                            "merge_cancel": custom.OnroadEventSP.EventName.canopyMergeCancel,
+                            "merge_expired": custom.OnroadEventSP.EventName.canopyMergeExpired}[cue[0]])
     except Exception:
       cloudlog.exception("canopy lane change announce failed")
 

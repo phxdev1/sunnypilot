@@ -118,6 +118,7 @@ from openpilot.sunnypilot.canopy import livevideo
 from openpilot.sunnypilot.canopy import locallink
 from openpilot.sunnypilot.canopy import settings_api
 from openpilot.sunnypilot.canopy import signal_read
+from openpilot.sunnypilot.canopy import merge_plan
 from openpilot.sunnypilot.canopy import sounds as canopy_sounds
 from openpilot.sunnypilot.canopy import params_file
 from openpilot.sunnypilot.canopy import rear_radar
@@ -222,6 +223,8 @@ REAR_BUS_HZ = 2.0
 REAR_LOG_S = 1.0
 REAR_FRESH_S = 1.0   # older than this and /hud says null: the radar or the thread went quiet
 _rear = {"obj": None, "snap": None, "t": 0.0, "n": 0, "err": None, "bus_t": 0.0, "log_t": 0.0}
+_rear_writer = merge_plan.RearWriter()   # Dec 29: the tracks for modeld's merge clear check (merge_plan.REAR_PATH), 10 Hz
+_lamp = merge_plan.LampTracker()          # Dec 29: the turn signal lamp off 0x60D, for Nav's pulse (/hud "merge")
 _LIGHT = {"on": False, "err": None, "reads": 0, "state": None, "lamp": None}
 _hotspot = hotspot_prefer.HotspotPrefer(onroad=lambda: onroad_now())   # Dec 19: wlan0 onto the phone hotspot onroad
 
@@ -367,6 +370,8 @@ def rear_step(frames, t_ns, now, mph=None, publish_bus=True):
     return None  # no radar frames at all (offroad, or a car without the radars)
   _rear["snap"], _rear["t"] = snap, now
   _rear["n"] += 1
+  # the merge clear check's record: x, y in m (y + = left), v in m/s (+ = gaining on us), nearest first
+  _rear_writer.publish([{"x": t["x"], "y": t["y"], "v": t["rel_mph"] / MS_TO_MPH, "side": t["side"]} for t in snap["tracks"]])
   if publish_bus and now - _rear["bus_t"] >= 1.0 / REAR_BUS_HZ:
     _rear["bus_t"] = now
     try:
@@ -413,8 +418,12 @@ def _rear_frames(sleep):
       mph = _r(c.carState.vEgo * MS_TO_MPH, 1)
     for raw in msgs:
       ev = messaging.log_from_bytes(raw)
+      now = time.monotonic()
+      for f in ev.can:
+        if f.address == merge_plan.LAMP_ADDR and f.src == 0:
+          _lamp.update(f.address, f.dat, now)
       frames = [(f.address, f.dat, f.src) for f in ev.can if f.address in rear_radar.ADDRS]
-      rear_step(frames, ev.logMonoTime, time.monotonic(), mph)
+      rear_step(frames, ev.logMonoTime, now, mph)
 
 
 def start_light_probe():
@@ -651,6 +660,15 @@ def lane_change():
   return _lc["data"]
 
 
+def merge():
+  """The merge state for Nav (/opt/leaf-sp/merge-v2/CONTRACT.md): modeld's record (canopy/merge_v2.py) with the lamp
+  joined, null once the record is older than merge_plan.MERGE_STALE_S (2 s)."""
+  try:
+    return merge_plan.merge_view(lamp=_lamp)
+  except Exception:
+    return None
+
+
 _GEAR = {"park": "P", "reverse": "R", "neutral": "N", "drive": "D", "low": "D", "brake": "D", "eco": "D", "sport": "D",
          "manumatic": "D"}
 
@@ -696,6 +714,7 @@ def build_frame(sm) -> dict:
     "rear": rear_frame(),
     "closure": closure(),
     "lanechange": lane_change(),
+    "merge": merge(),
     "gear": gear_letter(cs.gearShifter),
   }
   lk = None
@@ -836,7 +855,7 @@ HUD_KEEP_S = 0.5   # and at least 2/s, under the car app's 1 s stale mark
 HUD_MOVE_M = 0.1   # path, lanes, edges or lead must move this much to count as changed
 _hud_sent = {"frame": None, "t": 0.0}
 _drive_sent = {"frame": None, "t": 0.0}  # the drive event on /events is thinned the same way
-_HUD_SKIP = {"t", "path", "lanes", "edges", "lead", "mph", "rear"}
+_HUD_SKIP = {"t", "path", "lanes", "edges", "lead", "mph", "rear", "merge"}   # merge: its lamp edge stamps change every flash
 
 
 def _moved(a, b, tol) -> bool:
@@ -866,6 +885,9 @@ def hud_due(sent: dict, cur: dict, now: float) -> bool:
     return True
   if (prev.get("rear") is None) != (cur.get("rear") is None):
     return True
+  pm, cm = prev.get("merge"), cur.get("merge")
+  if (pm is None) != (cm is None) or (pm and cm and any(pm.get(k) != cm.get(k) for k in ("ready", "auto", "plan"))):
+    return True   # a merge state change goes out at once; the lamp edges ride the 0.5 s frames and the 0.2 s moves
   if now - sent["t"] < HUD_MIN_S:
     return False
   if rear_radar.moved(prev.get("rear"), cur.get("rear")):
@@ -1438,6 +1460,8 @@ class H(BaseHTTPRequestHandler):
       return self._json(200, {"parking": parking_state()})
     if path == "/lanechange":
       return self._json(200, {"lanechange": lane_change()})
+    if path == "/merge":
+      return self._json(200, {"merge": merge()})
     if path == "/garage":
       return self._json(200, {"garage": garage_state()})
     if path == "/lot":
