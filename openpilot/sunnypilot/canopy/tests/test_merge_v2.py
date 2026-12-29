@@ -289,15 +289,18 @@ def test_his_nudge_starts_it_at_once_when_clear_and_not_before(dh):
   assert step(dh, cs("left", pressed=True, torque=1.0)) == LCS.laneChangeStarting and dh.cues == ["merge_go"]
 
 
-def test_clear_lost_during_the_move_pulls_back_with_the_tone_and_the_request_stands(dh):
+def test_clear_lost_during_the_move_pulls_back_with_the_tone_and_needs_a_fresh_signal(dh):
   LCS = dh.L.LaneChangeState
   run(dh, cs("left"), START_FRAMES)
   assert dh.lane_change_state == LCS.laneChangeStarting
   assert step(dh, cs("left", bs_left=True), lane_info=lane("left", 1.7)) == LCS.preLaneChange
-  assert dh.cues == ["merge_go", "merge_cancel"] and (dh.merge_v2.req.phase, dh.merge_v2.req.why) == (mv2.WAIT_CLEAR, "blind_spot")
+  assert dh.cues == ["merge_go", "merge_cancel"] and (dh.merge_v2.req.phase, dh.merge_v2.req.why) == (mv2.CANCEL, "blind_spot")
   assert dh.merge_v2.req.aborts == 1
+  states = run(dh, cs("left"), 400)   # clear again, signal still on: never swings back out on its own
+  assert LCS.laneChangeStarting not in states and dh.cues == ["merge_go", "merge_cancel"]
+  run(dh, cs(None), 20)
   states = run(dh, cs("left"), START_FRAMES)
-  assert states[-1] == LCS.laneChangeStarting and dh.cues == ["merge_go", "merge_cancel", "merge_go"]
+  assert states[-1] == LCS.laneChangeStarting and dh.cues[-1] == "merge_go"
 
 
 def test_past_the_line_the_move_finishes_whatever_the_blind_spot_says(dh):

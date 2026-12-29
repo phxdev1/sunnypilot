@@ -10,7 +10,7 @@ The signal asks, the car waits for a good moment, says so, goes.
          His nudge toward the signal starts it at once when both hold. Clear or zone lost during the beat: the cancel
          tone, back to waiting, the request stands.
   MOVE   DesireHelper keeps checking clear through the move while the car is still clear of the line (bsm_abort's
-         window): lost there, the cancel tone and back to the lane, the request still held. Past the line it finishes.
+         window): lost there, the cancel tone and back to the lane, the request over until a fresh signal. Past the line it finishes.
   END    EXPIRE_S after the first signal frame, the expired tone; he signals again to ask again. A tap carries the
          request (dark at a tap's length is his tap ending). Signal off after a hold, the other signal, steering
          against it, the brake and the Nav swipe cancel it (cancel tone). He crosses himself before the car's move:
@@ -235,7 +235,7 @@ class MergeRequest:
     return "start"
 
   def aborted(self, why):
-    """The move was pulled back before the line: the request stands and waits again."""
+    """The move was pulled back before the line (counted; DesireHelper then ends the request)."""
     self.phase, self.why, self.aborts = WAIT_CLEAR, why, self.aborts + 1
 
   def end(self, phase, why):

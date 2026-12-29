@@ -513,7 +513,7 @@ class DesireHelper:
         if not going_left and carstate.rightBlindspot:
           self._right_bs_seen = True
         # Canopy merge v2 (step A): clear stays live through the move. Not clear before the line (the window above):
-        # back to the lane with the cancel tone, the request still held. His brake there cancels it. Past the line
+        # back to the lane with the cancel tone, the request over until he signals again. His brake there cancels it. Past the line
         # the change finishes. The blind spot latch below (_bsm_cancelled) is today's rule and does not run here.
         req = self._v2_req()
         v2 = req if (req is not None and req.phase == mv2.MOVING) else None
@@ -553,10 +553,11 @@ class DesireHelper:
             self._bsm_blocked = True
             self.lane_change_state = LaneChangeState.preLaneChange
           elif v2 is not None and v2_abort and not (opposite_blinker or torque_against or slowed_to_turn or v2_brake):
-            # merge v2: back to the lane, the cancel tone, the request waits again for clear
+            # merge v2: back to the lane with the cancel tone, and that ends the request: a fresh signal asks again, so it never
+            # swings back and forth (Mark, Dec 19)
             try:
               v2.aborted(v2_why)
-              self.merge_v2.log_phase(v2)
+              self._v2_end(v2, mv2.CANCEL, v2_why)
               self.merge_v2.tone("cancel")
               cloudlog.event("canopy_merge_v2", action="abort", side=v2.side, why=v2_why, t=round(self.lane_change_timer, 2),
                              gap=self.bsm_window.last_gap, mph=round(v_ego * CV.MS_TO_MPH))
