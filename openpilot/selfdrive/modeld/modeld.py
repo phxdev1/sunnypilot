@@ -38,6 +38,7 @@ from openpilot.system.camerad.cameras.nv12_info import get_nv12_info
 from openpilot.common.transformations.model import get_warp_matrix
 from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper
 from openpilot.sunnypilot.canopy.turn_finish import model_yaw_left
+from openpilot.sunnypilot.canopy.turn_plan import TurnPlanShadow
 from openpilot.selfdrive.controls.lib.drive_helpers import get_accel_from_plan, should_stop, smooth_value, get_curvature_from_plan
 from openpilot.selfdrive.modeld.parse_model_outputs import Parser
 from openpilot.selfdrive.modeld.fill_model_msg import fill_model_msg, fill_driving_model_data, fill_pose_msg, PublishState
@@ -341,6 +342,7 @@ def main(demo=False):
   prev_action = log.ModelDataV2.Action()
 
   DH = DesireHelper()
+  TPS = TurnPlanShadow()   # Canopy turn plan, shadow only: it logs, nothing reads it back
   DH.enable_bsm = has_bsm(CP, None) or CP.carFingerprint in ("NISSAN_LEAF", "NISSAN_LEAF_IC")  # Canopy: Leaf blind spot via 0x3F0
   RELC = RoadEdgeLaneChangeController()
 
@@ -497,6 +499,13 @@ def main(demo=False):
       if _dh_ms > 15. and time.monotonic() - getattr(DH, "_slow_logged", 0.) > 5.:
         DH._slow_logged = time.monotonic()   # Canopy, Dec 9: the desire step (Canopy hooks) ran long; a slow loop drops frames
         cloudlog.warning(f"canopy desire step slow: {_dh_ms:.1f} ms")
+      try:   # Canopy turn plan, shadow only: what the planned turn from a stop would ask for, logged next to the camera's
+        _cs = sm['carState']
+        TPS.frame(v_ego, sm['gpsLocationSP'] if sm.seen['gpsLocationSP'] and sm.alive['gpsLocationSP'] else None,
+                  1 if DH.desire == log.Desire.turnLeft else (-1 if DH.desire == log.Desire.turnRight else 0),
+                  action.desiredCurvature, lat_action_t, _cs.steeringPressed)
+      except Exception:
+        pass
       modelv2_send.modelV2.meta.laneChangeState = DH.lane_change_state
       modelv2_send.modelV2.meta.laneChangeDirection = DH.lane_change_direction
       mdv2sp_send.valid = modelv2_send.valid
