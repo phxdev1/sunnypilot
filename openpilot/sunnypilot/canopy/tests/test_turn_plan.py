@@ -321,8 +321,7 @@ def test_from_a_stop_on_three_of_his_passes_the_plan_is_live_and_what_it_sends_m
 
 def test_shadow_plans_send_nothing():
   for lib, crawl, steer, why in ((lib_of(track(), track(0.2)), 1.0, True, "few"),          # two passes
-                                 (lib_of(track(), track(), track()), 1.0, False, None),     # steering not allowed
-                                 (three(), 3.0, True, "rolling")):                          # moved off too fast to call it a stop
+                                 (lib_of(track(), track(), track()), 1.0, False, None)):    # steering not allowed
     car, plan = Car(lib), tp.TurnPlan(lib, steer=steer)
     approach(car, plan)
     sent = []
@@ -341,11 +340,33 @@ def test_one_drive_is_not_enough_however_many_passes():
   assert ev[0]["live"] is False and ev[0]["shadow"] == "few"
 
 
-def test_a_rolling_start_stays_shadow_until_the_car_has_stopped():
+def roll_in(lib, monkey=None):
+  """never stops: 8 m/s to 18 m short of the corner, then 3.5 m/s round it"""
+  car, plan = Car(lib), tp.TurnPlan(lib, steer=True)
+  car.go(plan, 8.0, 1, (-18.0 - car.y) / 8.0)
+  sent = []
+  ev, _ = car.go(plan, 3.5, 1, 20.0, sent=sent)
+  return car, ev, sent
+
+
+def test_a_rolling_start_near_the_corner_is_live_and_makes_the_turn():
+  car, ev, sent = roll_in(three())
+  assert ev[0]["e"] == "start" and ev[0]["live"] is True and 3.0 < ev[0]["v"] < tp.START_MAX_MS and ev[0]["ahead"] < tp.LIVE_AHEAD_M
+  assert min(c for c in sent if c is not None) < -0.08
+  assert abs(tp.wrap(car.h - math.pi)) < math.radians(8) and abs(car.y - R) < 1.2
+
+
+def test_rolling_starts_can_be_held_back_with_one_number(monkeypatch):
+  monkeypatch.setattr(tp, "LIVE_START_MS", 1.5)
+  car, ev, sent = roll_in(three())
+  assert ev[0]["live"] is False and ev[0]["shadow"] == "rolling" and set(sent) == {None}
+
+
+def test_rolling_in_from_far_back_is_shadow_until_it_is_at_the_corner():
   lib = three()
   car, plan = Car(lib), tp.TurnPlan(lib, steer=True)
-  ev = approach(car, plan)                                      # under 4 m/s on the way in: a plan, but shadow
-  assert ev[0]["e"] == "start" and ev[0]["live"] is False and ev[0]["shadow"] == "rolling" and ev[1]["e"] == "stopped"
+  ev = approach(car, plan)                                      # under 4 m/s some 32 m back: a plan, but shadow
+  assert ev[0]["e"] == "start" and ev[0]["live"] is False and ev[0]["shadow"] == "far" and ev[1]["e"] == "stopped"
   ev, _ = car.go(plan, 1.0, 1, 0.5)
   assert ev[0]["live"] is True
 

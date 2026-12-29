@@ -6,13 +6,14 @@ follow that line by distance, not time, until the camera can see the exit. The s
 A plan is LIVE (modeld sends its curvature in place of the camera's) only when all of this holds; every other plan
 is shadow, computed and logged the same way but never sent:
   - his turn signal is on that way as it starts (a turn asked for only by the route or his habits stays shadow);
-  - it started below LIVE_START_MS, that is from a stop or a crawl (rolling starts stay shadow until their logs say more);
+  - it started below LIVE_START_MS (now the same as START_MAX_MS, so a start from a stop and a rolling one both count);
   - it rests on at least LIVE_MIN_PASSES of his passes from LIVE_MIN_DRIVES drives, and the GPS fit held to LIVE_FIT_M;
   - the middle of the turn is within LIVE_AHEAD_M (creeping in a queue farther back, the camera keeps the lane);
   - /data/canopy/turn_plan_steer_off does not exist.
 A live plan ends at once, and the camera has the car again, when his hand pushes against it (HAND_NM for HAND_S), when
 the car is more than LIVE_OFF_DEG off the plan's heading, or above LIVE_MAX_MS. It is blind to traffic, people and
-anything in the road: his foot decides when and how fast, and his hand always wins.
+anything in the road: his foot decides when and how fast, and his hand always wins. On a rolling start it takes the
+wheel while the car is moving at up to START_MAX_MS; the simulator had 6 such turns (6 made, 3 by the camera alone).
 
 Forge builds the passes from every recorded drive (/opt/scratch/leaf-sim/loop/tp_lib.py) and pushes
 /data/canopy/turn_plans.json (canopy_sync):
@@ -84,7 +85,7 @@ FIT_MIN = 8             # fixes needed, spread over at least FIT_SPAN_M
 FIT_SPAN_M = 12.0
 FIT_EVERY_M = 0.5       # one fix kept per this distance
 
-LIVE_START_MS = 1.5     # only a plan that starts this slow may steer
+LIVE_START_MS = START_MAX_MS   # rolling starts steer too (Mark's choice, Dec 29, over Claude's from-a-stop-only 1.5); lower it to hold them back
 LIVE_MIN_PASSES = 3     # on unseen drives, lines from one or two passes were the weak ones (1.5 m against 1.0 m)
 LIVE_MIN_DRIVES = 2
 LIVE_FIT_M = 1.5
