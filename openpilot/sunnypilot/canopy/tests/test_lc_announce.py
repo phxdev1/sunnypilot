@@ -146,8 +146,8 @@ def test_a_swipe_for_an_earlier_change_does_not_cancel_this_one(dh, logged):
 def test_blind_spot_at_the_end_holds_it_then_it_announces_again(dh, logged, side):
   LCS = dh.L.LaneChangeState
   run(dh, cs(side), PAUSE_S - 0.3)
-  # a car arrives in the other side's blind spot: the either-side rule (4dbcc40b4) blocks it too
-  bs = dict(bs_left=side == "right", bs_right=side == "left")
+  # a car arrives in the blind spot on the side he is moving to
+  bs = dict(bs_left=side == "left", bs_right=side == "right")
   assert LCS.laneChangeStarting not in run(dh, cs(side, **bs), 3.)
   assert "blocked" in actions(logged)
   states = run(dh, cs(side), 4.)
@@ -166,8 +166,8 @@ def test_his_tap_going_dark_does_not_cancel(dh, logged):
   """A blocked pause outlives his 3-flash tap: the tap still stands, and it goes once the side clears."""
   LCS = dh.L.LaneChangeState
   tap_lit = TAP_S - 0.5                                 # carState lit; DesireHelper holds it 0.5 s more
-  states = run(dh, cs("left"), PAUSE_S - 0.3) + run(dh, cs("left", bs_right=True), tap_lit - PAUSE_S + 0.3)
-  states += run(dh, cs(None, bs_right=True), 2.)
+  states = run(dh, cs("left"), PAUSE_S - 0.3) + run(dh, cs("left", bs_left=True), tap_lit - PAUSE_S + 0.3)
+  states += run(dh, cs(None, bs_left=True), 2.)
   assert LCS.laneChangeStarting not in states and states[-1] == LCS.preLaneChange
   assert "tap" in actions(logged) and "cancel" not in actions(logged)
   states = run(dh, cs(None), 3.)

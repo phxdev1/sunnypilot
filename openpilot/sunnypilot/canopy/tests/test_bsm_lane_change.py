@@ -64,11 +64,12 @@ def test_no_start_toward_an_occupied_side_even_with_a_nudge(dh, side):
   states = [step(dh, cs(side, **bs, **nudge(side))) for _ in range(40)]
   assert LCS.laneChangeStarting not in states
   assert states[-1] == LCS.preLaneChange
-  # Dec 19: sides may be swapped (sensor-audit 6), so the far side's blind spot blocks too
-  far = [step(dh, cs(side, bs_left=side != "left", bs_right=side != "right", **nudge(side))) for _ in range(20)]
-  assert LCS.laneChangeStarting not in far
-  # and with both sides clear it goes
-  assert LCS.laneChangeStarting in [step(dh, cs(side, **nudge(side))) for _ in range(5)]
+  # with both sides occupied it still waits
+  both = [step(dh, cs(side, bs_left=True, bs_right=True, **nudge(side))) for _ in range(20)]
+  assert LCS.laneChangeStarting not in both
+  # Dec 29: the sides are settled, so a car only on the far side does not block it
+  far = dict(bs_left=side != "left", bs_right=side != "right")
+  assert LCS.laneChangeStarting in [step(dh, cs(side, **far, **nudge(side))) for _ in range(5)]
 
 
 @pytest.mark.parametrize("side", ["left", "right"])
@@ -145,15 +146,16 @@ def test_window_falls_back_to_time_without_a_line():
 
 
 @pytest.mark.parametrize("side", ["left", "right"])
-def test_a_car_on_the_far_side_before_the_line_also_cancels(dh, side):
+def test_a_car_on_the_far_side_does_not_cancel(dh, side):
   LCS = dh.L.LaneChangeState
   assert start(dh, side) == LCS.laneChangeStarting
   far = dict(bs_left=side != "left", bs_right=side != "right")
   states = [step(dh, cs(side, **far), lane_info=lane(side, 1.6)) for _ in range(3)]
-  assert states[-1] != LCS.laneChangeStarting
+  assert states[-1] == LCS.laneChangeStarting
 
 
-def test_side_occupied_either_side():
+def test_side_occupied_is_the_change_side():
   from openpilot.sunnypilot.canopy.bsm_abort import side_occupied
-  assert side_occupied(True, False, True) and side_occupied(False, True, False)
+  assert side_occupied(True, True, False) and side_occupied(False, False, True)
+  assert not side_occupied(True, False, True) and not side_occupied(False, True, False)
   assert not side_occupied(True, False, False)

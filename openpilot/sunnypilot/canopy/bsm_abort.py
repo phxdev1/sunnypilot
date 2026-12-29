@@ -13,10 +13,12 @@ Past the line the side radar is watching the lane beyond the target, so a car th
 Recorded drives (504 changes, Dec 19): the target line starts ~1.7 m away and the model relabels it at a gap of
 0.7 to 1.1 m, about 3 s in."""
 
-# Dec 19 (Mark): the rear radar object decode (sensor-audit.md section 6) says 0x3F0/0x3F3 may be swapped
-# (0x3F0 left, 0x3F3 right), against the status-bit read. Until a parked capture settles the sides, a car in
-# EITHER blind spot blocks a lane change and cancels one in its first part, whichever way the change goes.
-BSM_EITHER_SIDE = True
+# Dec 29: the sides are settled, 0x3F0 = left and 0x3F3 = right (as leaf_bsm.py reads them), so only
+# the blind spot on the change's own side counts. Proof on recorded drives (/opt/scratch/leaf-sim/radar-side): when the
+# car moves sideways, tracked cars move the other way in the radar frame (slope -0.99, 95% -1.18 to -0.81, 39 routes),
+# so radar y + is left, and 0x3F0's cars are at y + (93%), 0x3F3's at y - (84%). True puts back the Dec 19 rule: a car
+# on EITHER side blocks.
+BSM_EITHER_SIDE = False
 
 LINE_GAP_M = 0.9
 RELABEL_JUMP_M = 1.0

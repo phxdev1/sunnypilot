@@ -6,8 +6,8 @@ start, the lane-closure move (his tap after the prompt), and each extra change o
   1. Announce: the chime and the on-screen countdown on the comma (plannerd), and the spoken line on Nav when it is
      connected (hudd GET /lanechange and the /hud field "lanechange"; Nav says `text` once per `seq`).
   2. Pause: PAUSE_S from the announce, his blinker on, before any lateral move.
-  3. Go only if, at the end, nothing cancelled it and the blind spot allows it (bsm_abort.side_occupied: either side
-     while the radar sides are unconfirmed). Blocked at the end, it waits with the stock blocked alert; once clear it
+  3. Go only if, at the end, nothing cancelled it and the blind spot allows it (bsm_abort.side_occupied: the change side
+     only). Blocked at the end, it waits with the stock blocked alert; once clear it
      announces and pauses again, so it never moves off silently.
 During the pause he cancels by turning the blinker off, the opposite blinker, steering against it, the brake, or the
 swipe on Nav (POST /lanechange/cancel -> CANCEL_PATH). A cancel says "Staying in lane", and nothing restarts under
