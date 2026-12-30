@@ -38,6 +38,10 @@ try:
   from openpilot.sunnypilot.canopy.turn_exit import TurnExit
 except Exception:
   TurnExit = None
+try:
+  from openpilot.sunnypilot.canopy.haptic import HapticRequest
+except Exception:
+  HapticRequest = None
 
 try:
   from openpilot.sunnypilot.canopy.offload import Offload
@@ -151,6 +155,8 @@ class Car:
     self.turn_model = TurnModel(offload=offload) if TurnModel is not None and self.boost is not None else None
     # Canopy turn exit: let go before a strong hand faults the EPS, and start unwinding in time (canopy/turn_exit.py)
     self.turn_exit = TurnExit(offload=offload) if TurnExit is not None and self.CP.brand == "nissan" else None
+    # Canopy haptic: the wheel buzz (both lane flash flags in PROPILOT_HUD) while /dev/shm/canopy/haptic.json is fresh (canopy/haptic.py)
+    self.haptic = HapticRequest(offload=offload) if HapticRequest is not None and self.CP.brand == "nissan" else None
     if offload is not None:
       offload.start()
 
@@ -313,6 +319,8 @@ class Car:
       now_nanos = self.can_log_mono_time if REPLAY else int(time.monotonic() * 1e9)
       if self.turn_exit is not None:
         CC = self.turn_exit.shape(CS, CC)   # never raises; the same CC when it has nothing to change
+      if self.haptic is not None:
+        CC = self.haptic.shape(CC)          # never raises; both lane flash flags while a haptic request is fresh, nothing else
       # Canopy Boost: set the LKAS torque limit before the controller builds this frame's LKAS message. Boost is a
       # grant update() must renew every frame; expire_grant puts stock back once it is not renewed, whatever happened.
       if self.boost is not None:
@@ -328,6 +336,8 @@ class Car:
         self.last_actuators_output, can_sends = apply_led(self.CI, CS, CC, CC_SP_out, now_nanos, self.turn_model, self.boost)
       else:
         self.last_actuators_output, can_sends = self.CI.apply(CC, CC_SP_out, now_nanos)
+      if self.haptic is not None:
+        can_sends = self.haptic.patch_tone(can_sends, CS)   # the parked test's dash tone: Park at standstill only, never raises
       self.pm.send('sendcan', can_list_to_can_capnp(can_sends, msgtype='sendcan', valid=CS.canValid))
 
       self.CC_prev = CC
