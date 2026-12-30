@@ -177,7 +177,7 @@ def rig(tmp_path):
   h = DrowsyHook(offload=off, live_path=str(tmp_path / "shm" / "drowsy.json"), log_path=str(tmp_path / "data" / "drowsy.jsonl"),
                  off_path=str(tmp_path / "data" / "drowsy_off"), shadow_path=str(tmp_path / "data" / "drowsy_shadow"),
                  ok_path=str(tmp_path / "data" / "haptic_ok"), haptic_off_path=str(tmp_path / "data" / "haptic_off"),
-                 haptic_path=str(tmp_path / "shm" / "haptic.json"),
+                 haptic_path=str(tmp_path / "shm" / "haptic.json"), slow_off_path=str(tmp_path / "data" / "drowsy_slow_off"),
                  post=lambda *a: posts.append(a), clear=lambda *a: clears.append(a), wall=lambda: t[0] + 1e9, clock=lambda: t[0], gps=False)
   off.step()
 
@@ -500,3 +500,201 @@ def test_hudd_frame_carries_drowsy_as_a_discrete_change():
   assert '"drowsy": drowsy.hud_state(),' in src
   skip = src[src.index("_HUD_SKIP"):].split("\n", 1)[0]
   assert "drowsy" not in skip, "a stage change goes out at once"
+
+
+# --- slow down (Mark, Dec 29 6:41 PM: "cancel set speed so we decelerate. The shift in G should jolt me awake") -----------------
+# Not a cancel (the store: one cancel at 59.5 mph gave 0.42 m/s2 and steering was off after it, and it ends the car's own
+# following): a lower set speed through the plan source ICBM chases, the path the turn slowdown uses.
+
+MPH = D.MS_PER_MPH
+
+
+def test_cue_slow_holds_from_the_sustained_stage_to_the_end_in_the_quiet_stages():
+  c = DrowsyCue()
+  assert c.step(True, False, False, 100.0, sustained=False, quiet=True) == FIRE
+  assert c.slow is False, "the early stage buzzes only"
+  assert c.step(True, False, False, 103.0, sustained=True, quiet=True) == D.UPGRADE
+  assert c.slow is True
+  c.step(True, False, False, 103.5, sustained=False, quiet=True)
+  assert c.slow is True, "the stage does not go back: the slow holds to the end of the cue"
+  assert c.step(True, False, False, 108.0, sustained=True, quiet=True) == D.SOUND
+  assert c.slow is True, "the slow goes on under the sound"
+  assert c.step(True, True, False, 110.0, sustained=False, quiet=True) == END
+  assert c.slow is False
+
+
+def test_cue_slow_without_haptic_ok_still_needs_the_sustained_rule():
+  c = DrowsyCue()
+  assert c.step(True, False, False, 100.0, sustained=False, quiet=False) == FIRE
+  assert c.stage == D.SOUND and c.slow is False, "one 2.5 s closure: the sound, no slowing yet"
+  c.step(True, False, False, 104.0, sustained=True, quiet=False)
+  assert c.slow is True
+  c.step(True, True, False, 106.0, sustained=False, quiet=False)
+  assert c.slow is False
+
+
+def test_cue_slow_at_once_when_the_cue_fires_on_the_sustained_rule():
+  c = DrowsyCue()
+  c.step(True, False, False, 100.0, sustained=True, quiet=False)
+  assert c.slow is True
+
+
+def test_hook_live_file_carries_slow_and_the_fire_time_and_writes_when_slow_begins_without_an_event(rig):
+  drive(rig, [ds() for _ in range(15 * HZ)])
+  assert drive(rig, [ds(closed=True) for _ in range(3 * HZ)]) == [FIRE]      # no haptic_ok: the sound at once
+  rig.off.step()
+  live = json.loads(rig.live.read_text())
+  assert live["state"] == "on" and live["slow"] is False and live["fire"] == pytest.approx(rig.t[0] + 1e9 - 0.5, abs=0.1)
+  fire = live["fire"]
+  evs = drive(rig, [ds(closed=True) for _ in range(6 * HZ)])                 # 9 s closed: the window fills with no stage event
+  assert D.UPGRADE not in evs and D.SOUND not in evs
+  rig.off.step()
+  live = json.loads(rig.live.read_text())
+  assert live["slow"] is True and live["fire"] == fire and live["state"] == "on"
+  drive(rig, [ds() for _ in range(3 * HZ)])
+  rig.off.step()
+  live = json.loads(rig.live.read_text())
+  assert live["state"] == "off" and live["slow"] is False
+
+
+def test_hook_with_haptic_ok_slow_begins_at_the_upgrade(rig):
+  rig.flag("haptic_ok")
+  drive(rig, [ds() for _ in range(15 * HZ)])
+  drive(rig, [ds(closed=True) for _ in range(3 * HZ)])
+  rig.off.step()
+  assert json.loads(rig.live.read_text())["slow"] is False
+  evs = drive(rig, [ds(closed=True) for _ in range(6 * HZ)])
+  assert D.UPGRADE in evs
+  rig.off.step()
+  live = json.loads(rig.live.read_text())
+  assert live["slow"] is True and live["stage"] == D.SUSTAINED
+
+
+def test_hook_drowsy_slow_off_flag_keeps_slow_false_read_off_the_loop(rig, monkeypatch):
+  rig.flag("drowsy_slow_off")
+  assert rig.h.slow_off
+  drive(rig, [ds() for _ in range(15 * HZ)])
+  rig.off.step()
+  monkeypatch.setattr(os.path, "exists", lambda *a: pytest.fail("the loop looked at a flag on disk"))
+  drive(rig, [ds(closed=True) for _ in range(9 * HZ)])
+  monkeypatch.undo()
+  rig.off.step()
+  live = json.loads(rig.live.read_text())
+  assert live["state"] == "on" and live["stage"] == D.SOUND and live["slow"] is False
+  lines = [json.loads(x) for x in rig.log.read_text().splitlines()]
+  assert lines[0]["slow_off"] is True
+
+
+def test_hook_shadow_writes_no_slow(rig):
+  rig.flag("drowsy_shadow")
+  drive(rig, [ds() for _ in range(15 * HZ)])
+  drive(rig, [ds(closed=True) for _ in range(9 * HZ)])
+  rig.off.step()
+  assert json.loads(rig.live.read_text())["state"] == "off"
+
+
+# the planner side: the guard that turns "slow" into a set speed target, fed one frame at a time
+
+def slow_frames(g, n, slow=True, fire=100.0, v=65 * MPH, set_v=65 * MPH, cruise=True, gas=False, brake=False):
+  out = []
+  for _ in range(n):
+    out.append(g.update(slow, fire, v, set_v, cruise, gas, brake))
+  return out
+
+
+def test_slow_target_is_the_set_speed_minus_10_mph_while_slow_holds_and_none_after():
+  g = D.SlowGuard()
+  assert slow_frames(g, 3, slow=False) == [None] * 3
+  t = slow_frames(g, 5)
+  assert all(x == pytest.approx(55 * MPH) for x in t)
+  assert g.last == {"ev": "slow", "set_mph": 65, "target_mph": 55, "mph": 65} or g.last["ev"] == "slow"
+  assert slow_frames(g, 2, slow=False) == [None, None], "eyes open 2 s: the cue ends, the target goes, ICBM brings his set speed back"
+
+
+def test_slow_target_never_under_45_mph_and_never_a_raise():
+  g = D.SlowGuard()
+  assert slow_frames(g, 1, v=52 * MPH, set_v=52 * MPH)[0] == pytest.approx(45 * MPH)
+  g = D.SlowGuard()
+  assert slow_frames(g, 1, v=52 * MPH, set_v=45 * MPH) == [None], "a set speed at the floor: nothing to lower"
+  g = D.SlowGuard()
+  assert slow_frames(g, 1, v=60 * MPH, set_v=40 * MPH) == [None], "never a raise: the set speed is under the floor already"
+
+
+def test_slow_needs_cruise_on_and_the_car_above_50_mph():
+  g = D.SlowGuard()
+  assert slow_frames(g, 2, cruise=False) == [None, None]
+  assert slow_frames(g, 2, v=50 * MPH) == [None, None]
+  assert slow_frames(g, 1, v=50.5 * MPH)[0] == pytest.approx(55 * MPH)
+  g = D.SlowGuard()
+  assert slow_frames(g, 1, set_v=D.V_CRUISE_UNSET_MS)[0] is None, "no set speed yet"
+
+
+def test_slow_lets_go_for_this_cue_when_he_presses_a_pedal_or_changes_the_set_speed():
+  g = D.SlowGuard()
+  assert slow_frames(g, 2)[-1] == pytest.approx(55 * MPH)
+  assert slow_frames(g, 1, gas=True) == [None] and g.last["ev"] == "let_go" and g.last["why"] == "gas"
+  assert slow_frames(g, 3) == [None] * 3, "and stays let go while this cue lasts"
+  assert slow_frames(g, 1, slow=False) == [None]
+  assert slow_frames(g, 1, fire=200.0)[0] == pytest.approx(55 * MPH), "the next cue asks again"
+  assert slow_frames(g, 1, fire=200.0, brake=True) == [None] and g.last["why"] == "brake"
+  g = D.SlowGuard()
+  slow_frames(g, 2)
+  assert slow_frames(g, 1, set_v=70 * MPH) == [None] and g.last["why"] == "set_speed"
+  assert slow_frames(g, 2, set_v=70 * MPH) == [None, None]
+  g = D.SlowGuard()
+  slow_frames(g, 2)
+  assert slow_frames(g, 1, cruise=False) == [None] and g.last["why"] == "cruise_off"
+  assert slow_frames(g, 1) == [None], "cruise back on inside the cue: he did that, it stays let go"
+
+
+def test_slow_a_new_cue_inside_the_same_slow_run_rearms_on_the_fire_time():
+  g = D.SlowGuard()
+  slow_frames(g, 1, gas=True)
+  assert slow_frames(g, 1) == [None]
+  assert slow_frames(g, 1, fire=300.0)[0] == pytest.approx(55 * MPH)
+
+
+def test_slow_keeps_the_target_once_asked_when_the_car_slows_under_50(tmp_path):
+  """The gate is on asking: once the car is slowing (the point), the target stays until the cue ends."""
+  g = D.SlowGuard()
+  slow_frames(g, 1)
+  assert slow_frames(g, 1, v=48 * MPH)[0] == pytest.approx(55 * MPH)
+
+
+def test_drowsy_slow_reads_the_live_file_fresh_and_on_with_slow(tmp_path):
+  p = str(tmp_path / "drowsy.json")
+  now = [5000.0]
+  s = D.DrowsySlow(p, wall=lambda: now[0])
+  cs = N(cruiseState=N(enabled=True), gasPressed=False, brakePressed=False)
+  assert s.update(65 * MPH, 65 * MPH, cs) is None
+  D.write_live(p, {"t": now[0], "state": "on", "slow": False, "fire": 4990.0, "seq": 1})
+  assert s.update(65 * MPH, 65 * MPH, cs) is None
+  D.write_live(p, {"t": now[0], "state": "on", "slow": True, "fire": 4990.0, "seq": 2})
+  assert s.update(65 * MPH, 65 * MPH, cs) == pytest.approx(55 * MPH)
+  assert s.guard.last["ev"] == "slow"
+  now[0] += D.LIVE_FRESH_S + 0.1
+  assert s.update(65 * MPH, 65 * MPH, cs) is None, "dmonitoringd gone: the target goes"
+  D.write_live(p, {"t": now[0], "state": "off", "slow": False, "seq": 3})
+  assert s.update(65 * MPH, 65 * MPH, cs) is None
+  D.write_live(p, {"t": now[0], "state": "on", "slow": True, "fire": now[0] - 5, "seq": 4})
+  assert s.update(65 * MPH, 65 * MPH, N(cruiseState=N(enabled=True), gasPressed=True, brakePressed=False)) is None
+  assert s.guard.last["why"] == "gas"
+
+
+def test_drowsy_slow_never_raises_from_a_bad_file(tmp_path):
+  p = tmp_path / "drowsy.json"
+  p.write_text("{not json")
+  s = D.DrowsySlow(str(p), wall=lambda: 5000.0)
+  assert s.update(65 * MPH, 65 * MPH, N(cruiseState=N(enabled=True), gasPressed=False, brakePressed=False)) is None
+
+
+def test_slow_plan_source_and_planner_wiring():
+  capnp = (OPENPILOT / "cereal" / "custom.capnp").read_text()
+  assert re.search(r"enum LongitudinalPlanSource \{[^}]*canopyDrowsySlow @5;", capnp, re.S)
+  planner = (OPENPILOT / "sunnypilot" / "selfdrive" / "controls" / "lib" / "longitudinal_planner.py").read_text()
+  i = planner.index("LongitudinalPlanSource.canopyDrowsySlow] = ")
+  block = planner[planner.rindex("try:", 0, i):planner.index("except Exception", i)]
+  assert "drowsy_slow.update(" in block and "targets[LongitudinalPlanSource.canopyDrowsySlow] = (" in block
+  assert block.index("drowsy_slow.update(") < block.index("targets[LongitudinalPlanSource.canopyDrowsySlow]")
+  assert planner.index("self.source = min(targets") > i, "the slow target goes in before the lowest target is picked"
+  assert "a_ego)" in planner[i:i + 120], "never a brake request of its own: the target carries a_ego like canopyTurn"

@@ -34,6 +34,19 @@ touches memory.
 
 Every fire and end: /data/canopy/drowsy.jsonl. Off: /data/canopy/drowsy_off. Log only (no banner, no sound):
 /data/canopy/drowsy_shadow.
+
+Slow down (Mark, Dec 29 6:41 PM: "cancel set speed so we decelerate. The shift in G should jolt me awake"). Not a
+cancel: the store's one feet-off cancel at 59.5 mph gave 0.42 m/s2 (0.68 at most), steering was off after it, and a
+cancel ends the car's own following. Lowering the set speed with cruise on (235 cases above 45 mph) gave a peak of
+0.85 m/s2 (0.93 to 1.05 for drops over 7 mph), starting about 0.7 s after the drop, with following and steering kept.
+So: while the cue's sustained stage holds (the window rule has been met in this cue; the live file says "slow"), plannerd
+(DrowsySlow, SlowGuard) puts his set speed minus SLOW_DROP, never under SLOW_FLOOR, into the longitudinal plan as the
+source canopyDrowsySlow, the path the turn slowdown uses, which ICBM chases with SET- presses. Only with cruise on and the
+car above SLOW_MIN_V; never a raise (the lowest target wins, and a target at or above his set speed is not asked); never a
+brake request (the target carries a_ego, like canopyTurn). The cue's end (eyes open 2 s) takes the target away and ICBM
+brings his own set speed back (the store: the cluster is back within about 1.5 s). His pedal, his cruise going off or his
+own set speed change lets go for this cue. Off: /data/canopy/drowsy_slow_off (read on the offload thread). Shadow writes
+no live file, so it never slows.
 """
 import bisect
 import collections
@@ -82,6 +95,15 @@ BUZZ_ON_S, BUZZ_OFF_S = 1.0, 0.5
 SOUND_AFTER_S = 5.0
 HAPTIC_RENEW_S = 0.2        # under haptic.FRESH_S (0.3): the request is renewed through a buzz
 CUE_QUIET = "drowsy_quiet"  # the live file's cue name in the quiet stages: plannerd plays the sound on "drowsy" only
+
+# Slow down (Mark, Dec 29 6:41 PM)
+SLOW_OFF_PATH = "/data/canopy/drowsy_slow_off"
+MS_PER_MPH = 0.44704
+SLOW_DROP = 10. * MS_PER_MPH        # under ICBM's MAX_DROP (4.5 m/s), so the jump_down hold never catches it
+SLOW_FLOOR = 45. * MS_PER_MPH
+SLOW_MIN_V = 50. * MS_PER_MPH       # the car must be above this to ask
+SET_CHANGE = 0.2                    # m/s: his own set speed moved (his smallest press is 1 mph or 1 km/h)
+V_CRUISE_UNSET_MS = 145. / 3.6      # the planner clamps carState.vCruise to V_CRUISE_MAX (145 km/h): unset reads as this
 
 WINDOW_N = WINDOW_S * HZ
 WINDOW_MIN = int(round(WINDOW_FRAC * WINDOW_N))
@@ -190,10 +212,17 @@ class DrowsyCue:
     self.repeats = 0
     self.stage = None                  # EARLY | SUSTAINED | SOUND while active
     self.stage_t = 0.0                 # when the stage began
+    self.sustained_seen = False        # the window rule has held at some point in this cue
 
   @property
   def sound(self):
     return self.active and self.stage == SOUND
+
+  @property
+  def slow(self):
+    """The slow down may be asked: the cue is up and its sustained stage has been reached (stage b; with no haptic_ok the
+    sound stage carries it once the window rule holds). Latched to the end of the cue, as the stage is."""
+    return self.active and self.sustained_seen
 
   def buzz(self, now):
     """Is the wheel buzz on at now? EARLY: EARLY_BUZZ_S once; SUSTAINED and SOUND: BUZZ_ON_S on, BUZZ_OFF_S off from the
@@ -217,6 +246,7 @@ class DrowsyCue:
         self.text = TEXT_BREAK if len(self.fires) >= 2 else TEXT_EYES
         self.fire_t = self.last_cue_t = now
         self.repeats = 0
+        self.sustained_seen = bool(sustained)
         if not quiet:
           self.stage, self.stage_t = SOUND, -1.0    # as SPEC.md: the sound at once, no buzz
         elif sustained:
@@ -230,6 +260,8 @@ class DrowsyCue:
     if eyes_open or standstill:
       self.active = False
       return END
+    if sustained:
+      self.sustained_seen = True
     if self.stage != SOUND:
       if not quiet:
         # the buzz went off or was never proved while the cue is up: the sound now, and no buzz pattern
@@ -265,7 +297,7 @@ class DrowsyHook:
 
   def __init__(self, offload=None, live_path=LIVE_PATH, log_path=LOG_PATH, off_path=OFF_PATH, shadow_path=SHADOW_PATH,
                post=None, clear=None, wall=time.time, clock=time.monotonic, gps=True,
-               ok_path=None, haptic_off_path=None, haptic_path=None):
+               ok_path=None, haptic_off_path=None, haptic_path=None, slow_off_path=SLOW_OFF_PATH):
     from openpilot.sunnypilot.canopy.offload import Offload, append_line
     from openpilot.sunnypilot.canopy import haptic
     self.ok_path = haptic.OK_PATH if ok_path is None else ok_path
@@ -273,6 +305,10 @@ class DrowsyHook:
     self.haptic_path = haptic.REQUEST_PATH if haptic_path is None else haptic_path
     self._request, self._clear_haptic = haptic.request, haptic.clear
     self.quiet = False          # haptic_ok and not haptic_off: the quiet stages are on
+    self.slow_off_path = slow_off_path
+    self.slow_off = False       # drowsy_slow_off: the live file never says slow
+    self._slow_live = False     # what the live file last said about slow
+    self._fire_wall = 0.0       # wall time of the cue's fire: the planner tells one cue from the next by it
     self._buzz = False
     self._renew_t = -1e18
     if post is None or clear is None:
@@ -303,6 +339,7 @@ class DrowsyHook:
     self.off = os.path.exists(self.off_path)
     self.shadow = os.path.exists(self.shadow_path)
     self.quiet = os.path.exists(self.ok_path) and not os.path.exists(self.haptic_off_path)
+    self.slow_off = os.path.exists(self.slow_off_path)
 
   def _poll_gps(self):
     try:
@@ -329,6 +366,7 @@ class DrowsyHook:
     ev = self.cue.step(self.rule.hold, self.rule.open, v < STANDSTILL, now, sustained=self.rule.sustained, quiet=self.quiet)
     if ev == FIRE:
       self.seq += 1
+      self._fire_wall = self._wall()
       rec = {"ev": FIRE, "text": self.cue.text, "shadow": self.shadow, "fires_10min": len(self.cue.fires), **self._stage()}
       self._log(rec)
       self._show()
@@ -341,16 +379,27 @@ class DrowsyHook:
       self._show()
     elif ev == END:
       self._end("standstill" if v < STANDSTILL else "eyes_open")
+    elif self.cue.active and self._slow() != self._slow_live:
+      # the window rule met inside a cue that is already at the sound (no haptic_ok): no stage event, but the planner
+      # must hear that the slow down may begin (or that drowsy_slow_off was set)
+      self._write_live()
     self._haptic(now)
     return ev
 
+  def _slow(self):
+    return self.cue.slow and not self.slow_off
+
   def _stage(self):
-    return {"stage": self.cue.stage, "quiet": self.quiet, **self.rule.numbers()}
+    return {"stage": self.cue.stage, "quiet": self.quiet, "slow_off": self.slow_off, **self.rule.numbers()}
 
   def _show(self):
     """The banner and the live file (the sound through cue "drowsy" only in the sound stage). Not in shadow."""
     if not self.shadow:
       self.offload.submit(self._post, BANNER_SOURCE, self.cue.text, "heads_up", LIVE_FRESH_S)
+      self._write_live()
+
+  def _write_live(self):
+    if not self.shadow:
       self.offload.submit(write_live, self.live_path, self._live("on", self.cue.text))
 
   def _haptic(self, now):
@@ -379,8 +428,11 @@ class DrowsyHook:
   def _live(self, state, text):
     now = self._wall()
     sound = self.cue.sound
+    on = state == "on"
+    self._slow_live = on and self._slow()
     return {"t": round(now, 2), "state": state, "cue": FEATURE if sound else CUE_QUIET, "text": text, "seq": self.seq, "ct": round(now, 2),
-            "stage": self.cue.stage if state == "on" else None, "sound": sound}
+            "stage": self.cue.stage if on else None, "sound": sound, "slow": self._slow_live,
+            "fire": round(self._fire_wall, 2) if on else None}
 
 
 def hud_state(path=LIVE_PATH, wall=time.time):
@@ -430,3 +482,80 @@ class DrowsyLive:
       return self._wall() - float(d.get("t", 0.0)) <= LIVE_FRESH_S
     except (TypeError, ValueError):
       return False
+
+
+# --- slow down: the planner side (Mark, Dec 29 6:41 PM) ------------------------------------------------------------------
+
+class SlowGuard:
+  """The pure guard, one frame at a time: slow (the live file's flag), fire (the cue's fire time: a new cue re-arms),
+  the car's speed, his set speed (carState.vCruise, which ICBM's own presses do not move), cruise on, gas, brake, all in
+  m/s. Returns the set speed to ask for, or None. Asked once per cue: his set speed minus SLOW_DROP, never under
+  SLOW_FLOOR, only with cruise on and the car above SLOW_MIN_V, and never at or above his set speed. Once asked it holds
+  to the cue's end (the car slowing under SLOW_MIN_V is the point). Gas, brake, cruise going off or his own set speed
+  moving lets go for this cue. event is this frame's record (slow, let_go, end) or None; last is the latest record."""
+
+  def __init__(self):
+    self.fire = None
+    self.v = None           # the set speed asked for, m/s
+    self.set0 = None        # his set speed when it was asked
+    self.gone = None        # why this cue let go, while it lasts
+    self.event = None
+    self.last = None
+
+  def _note(self, ev, **kw):
+    self.event = self.last = {"ev": ev, **kw}
+
+  def update(self, slow, fire, v_ego, v_cruise, cruise_on, gas, brake):
+    self.event = None
+    if not slow:
+      if self.v is not None:
+        self._note("end", set_mph=round(self.set0 / MS_PER_MPH), mph=round(v_ego / MS_PER_MPH))
+      self.fire = self.v = self.set0 = self.gone = None
+      return None
+    if fire != self.fire:
+      self.fire, self.v, self.set0, self.gone = fire, None, None, None
+    if self.gone is not None:
+      return None
+    why = "gas" if gas else "brake" if brake else None
+    if self.v is not None:
+      if why is None and not cruise_on:
+        why = "cruise_off"
+      elif why is None and abs(v_cruise - self.set0) > SET_CHANGE:
+        why = "set_speed"
+      if why is None:
+        return self.v
+      self.gone, self.v = why, None
+      self._note("let_go", why=why, mph=round(v_ego / MS_PER_MPH))
+      return None
+    if why is not None:
+      self.gone = why
+      self._note("let_go", why=why, mph=round(v_ego / MS_PER_MPH))
+      return None
+    if not cruise_on or v_ego <= SLOW_MIN_V or not 0. < v_cruise < V_CRUISE_UNSET_MS:
+      return None
+    target = max(v_cruise - SLOW_DROP, SLOW_FLOOR)
+    if target >= v_cruise:
+      return None
+    self.v, self.set0 = target, v_cruise
+    self._note("slow", set_mph=round(v_cruise / MS_PER_MPH), target_mph=round(target / MS_PER_MPH), mph=round(v_ego / MS_PER_MPH))
+    return target
+
+
+class DrowsySlow:
+  """plannerd: the set speed target for the drowsy slow down this frame (m/s) or None, from the cue's live file (fresh and
+  on with slow, the same file CueReader polls) through SlowGuard. Never raises."""
+
+  def __init__(self, path=LIVE_PATH, wall=time.time):
+    self.live = DrowsyLive(path, wall)
+    self.guard = SlowGuard()
+
+  def update(self, v_ego, v_cruise, CS):
+    try:
+      d = self.live.data if self.live.up() else None
+      slow = d is not None and d.get("slow") is True
+      fire = d.get("fire") if slow else None
+      return self.guard.update(slow, fire, float(v_ego), float(v_cruise), bool(CS.cruiseState.enabled), bool(CS.gasPressed),
+                               bool(CS.brakePressed))
+    except Exception:
+      self.guard.event = None
+      return None

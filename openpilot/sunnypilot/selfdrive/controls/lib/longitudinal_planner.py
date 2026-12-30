@@ -27,7 +27,7 @@ from openpilot.sunnypilot.canopy.lane_hold import LaneHold
 from openpilot.sunnypilot.canopy.trouble_spot import TroubleSpots
 from openpilot.sunnypilot.canopy.curve_regen import CurveRegen
 from openpilot.sunnypilot.canopy.lc_announce import CueReader as LaneChangeCues
-from openpilot.sunnypilot.canopy.drowsy import LIVE_PATH as DROWSY_LIVE_PATH
+from openpilot.sunnypilot.canopy.drowsy import LIVE_PATH as DROWSY_LIVE_PATH, DrowsySlow
 from openpilot.common.swaglog import cloudlog
 
 LongitudinalPlanSource = custom.LongitudinalPlanSP.LongitudinalPlanSource
@@ -49,6 +49,7 @@ class LongitudinalPlannerSP:
     self.lane_hold = LaneHold()
     self.lc_cues = LaneChangeCues()
     self.drowsy_cues = LaneChangeCues(DROWSY_LIVE_PATH)
+    self.drowsy_slow = DrowsySlow()
     self.red_light = RedLight()
     self.parking = Parking()
     self.auto_resume = AutoResumeShadow()
@@ -242,6 +243,19 @@ class LongitudinalPlannerSP:
     turn_v = self.curve_regen.turn_slow.set_speed_out
     if turn_v is not None:
       targets[LongitudinalPlanSource.canopyTurn] = (turn_v, a_ego)
+
+    # Canopy drowsy slow (Mark, Dec 29: "the shift in G should jolt me awake"): while the drowsy cue's sustained stage
+    # holds (dmonitoringd's live file says slow) his set speed minus 10 mph, never under 45, with cruise on above 50 mph,
+    # goes in as canopyDrowsySlow for ICBM to chase, the same way as a turn's; the cue's end takes it away and ICBM brings
+    # his set speed back. His pedal, cruise off or his own set speed change lets go for the cue. Never a brake request.
+    try:
+      slow_v = self.drowsy_slow.update(v_ego, v_cruise, CS)
+      if self.drowsy_slow.guard.event is not None:
+        cloudlog.event("canopy_drowsy_slow", **self.drowsy_slow.guard.event)
+      if slow_v is not None:
+        targets[LongitudinalPlanSource.canopyDrowsySlow] = (slow_v, a_ego)
+    except Exception:
+      cloudlog.exception("canopy drowsy slow failed")
 
     self.source = min(targets, key=lambda k: targets[k][0])
     self.output_v_target, self.output_a_target = targets[self.source]

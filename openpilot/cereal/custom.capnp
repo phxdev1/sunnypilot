@@ -336,6 +336,7 @@ struct LongitudinalPlanSP @0xf35cc4560bbf6ec2 {
     sccMap @2;
     speedLimitAssist @3;
     canopyTurn @4;
+    canopyDrowsySlow @5;
   }
 
   struct E2eAlerts {

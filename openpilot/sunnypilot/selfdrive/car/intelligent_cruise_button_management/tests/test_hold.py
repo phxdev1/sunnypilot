@@ -128,3 +128,20 @@ class TestHold:
     drive(icbm, 30, plan(30), 3)
     drive(icbm, 30, plan(30), 3, plan_age=1.0)
     assert [e[1]["reason"] for e in events] == ["not_positive", "plan_stale"]
+
+
+class TestDrowsySlow:
+  """Canopy drowsy slow (Dec 29): the set speed minus 10 mph (under MAX_DROP) is chased, and his set speed comes back
+  by itself when the target goes."""
+
+  def test_set_speed_minus_10_mph_is_followed_and_comes_back(self, icbm, events):
+    engage(icbm, 65, 65)
+    assert drive(icbm, 65, plan(55, LongitudinalPlanSource.canopyDrowsySlow), 2) == SendButtonState.decrease
+    assert icbm.hold_reason is None and events == []
+    assert drive(icbm, 55, plan(55, LongitudinalPlanSource.canopyDrowsySlow), 2) == SendButtonState.none
+    assert drive(icbm, 55, plan(65), 2) == SendButtonState.increase, "the cue ended: back to his own set speed"
+    assert drive(icbm, 65, plan(65), 2) == SendButtonState.none
+
+  def test_the_floor_at_45_from_a_set_speed_of_52(self, icbm):
+    engage(icbm, 52, 52)
+    assert drive(icbm, 52, plan(45, LongitudinalPlanSource.canopyDrowsySlow), 2) == SendButtonState.decrease
