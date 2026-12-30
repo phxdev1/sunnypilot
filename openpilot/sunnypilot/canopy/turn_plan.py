@@ -10,8 +10,8 @@ is shadow, computed and logged the same way but never sent:
   - it rests on at least LIVE_MIN_PASSES of his passes from LIVE_MIN_DRIVES drives, and the GPS fit held to LIVE_FIT_M;
   - the middle of the turn is within LIVE_AHEAD_M (creeping in a queue farther back, the camera keeps the lane);
   - /data/canopy/turn_plan_steer_off does not exist.
-A live plan ends at once, and the camera has the car again, when his hand pushes against it (HAND_NM for HAND_S), when
-the car is more than LIVE_OFF_DEG off the plan's heading, or above LIVE_MAX_MS. It is blind to traffic, people and
+A live plan ends at once, and the camera has the car again, when his hand pushes against it (HAND_NM for HAND_S) or when
+the car is more than LIVE_OFF_DEG off the plan's heading; above LIVE_MAX_MS it fades out over FAST_FADE_S. It is blind to traffic, people and
 anything in the road: his foot decides when and how fast, and his hand always wins. On a rolling start it takes the
 wheel while the car is moving at up to START_MAX_MS; the simulator had 6 such turns (6 made, 3 by the camera alone).
 
@@ -34,9 +34,10 @@ is 6 degrees of turn); candidates are grouped by how far ahead their middle is a
 the plan is the median of their headings by distance from here. From then on only the distance driven and the heading
 turned since the start are used:
   curvature = -(plan's bend LOOK ahead + GAIN * (plan heading here - heading turned))
-(the command is left negative). Past HANDOVER_DEG of turn, once the camera's own curvature agrees in sign and is at
-least half as big, the plan fades out over FADE_S and the camera has the car again; it also fades out at the end of
-the line. No pass, no plan: the camera drives as it does today.
+(the command is left negative). The plan keeps the car through the exit (EXIT_HOLD, Dec 29): EXIT_M past the point where
+the line's own bend drops under EXIT_K, and with the camera asking within EXIT_AGREE of the line, it fades out over FADE_S and the camera has the car again. Before that the camera
+took over past HANDOVER_DEG of turn once its curvature agreed in sign and was at least half as big, and at the El Marino
+right the wheel then came back late (EXIT_HOLD False puts that rule back). It also fades out at the end of the line. No pass, no plan: the camera drives as it does today.
 
 The same file runs in the simulator (simfast.py mode 5), so what is logged on the car can be laid next to it.
 
@@ -94,6 +95,12 @@ LIVE_OFF_DEG = 30.0
 LIVE_MAX_MS = 8.0
 HAND_NM = 1.5           # hand torque against the plan (his own steering is 1.9 Nm at the median)
 HAND_S = 0.2
+EXIT_HOLD = True      # keep the line through the exit: the camera gets the car back once the line has straightened, not at HANDOVER_DEG
+                      # (Dec 29: at El Marino the camera took over mid-turn and the wheel came back 0.75 s late; False = the old rule)
+EXIT_K = 0.015        # the line counts as straight under this bend (1/m)
+EXIT_AGREE = 0.03     # and the camera gets the car only while it asks for about what the line does (1/m); else the line runs on to its end
+EXIT_M = 2.0          # and this far past that point the fade to the camera begins
+FAST_FADE_S = 0.5     # over LIVE_MAX_MS the plan fades out this quickly instead of cutting, so the command never steps
 
 
 def wrap(a):
@@ -213,7 +220,7 @@ class TurnPlan:
 
   def _start(self, t, side, v, signal=None):
     self.d0, self.h0, self.side, self.t0 = self.d, self.h, side, t
-    self.w, self.go, self.quit_t = 1., False, None
+    self.w, self.go, self.go_why, self.quit_t = 1., False, "camera", None
     at = self.place() if self.lib is not None else None
     self.plan = self.lib.pick(at[0], at[1], side, self.skip) if at is not None else None
     if self.plan is None:
@@ -237,6 +244,9 @@ class TurnPlan:
     self.q = np.arange(len(h)) * self.lib.ds
     self.sm = np.convolve(np.pad(h, 3, "edge"), np.ones(7) / 7, "valid")
     self.k = np.gradient(self.sm, self.lib.ds)
+    pk = int(np.abs(self.k).argmax())
+    flat = np.flatnonzero(np.abs(self.k[pk:]) < EXIT_K)
+    self.exit_d = float(self.q[pk + flat[0]] + EXIT_M) if len(flat) else float(self.q[-1])   # where the turn's own bend is over
     self.state = "run"
     self.ev = dict(e="start", side=side, v=round(v, 2), n=self.plan["n"], drives=self.plan["drives"],
                    ahead=round(self.plan["ahead"], 1), off=round(self.plan["off"], 1),
@@ -294,10 +304,11 @@ class TurnPlan:
     if d > self.q[-1] - 2:
       self.w = max(0., self.w - dt / FADE_S)
       why = "end"
-    elif self.handover and (self.go or (abs(a) > math.radians(HANDOVER_DEG) and model_curv * c > 0 and abs(model_curv) > .5 * abs(c))):
+    elif self.go or (self.handover and (d > self.exit_d and abs(model_curv - c) < EXIT_AGREE if EXIT_HOLD else
+                                        (abs(a) > math.radians(HANDOVER_DEG) and model_curv * c > 0 and abs(model_curv) > .5 * abs(c)))):
       self.go = True
-      self.w = max(0., self.w - dt / FADE_S)
-      why = "camera"
+      self.w = max(0., self.w - dt / (FAST_FADE_S if self.go_why == "fast" else FADE_S))
+      why = self.go_why
     if side != self.side and abs(a) < math.radians(QUIT_DEG):
       self.quit_t = t if self.quit_t is None else self.quit_t
       if t - self.quit_t > QUIT_S:
@@ -313,8 +324,8 @@ class TurnPlan:
         self.hand_t = None
       if abs(float(np.interp(d, self.q, self.sm)) - a) > math.radians(LIVE_OFF_DEG):
         self.w, why = 0., "off_line"
-      if v > LIVE_MAX_MS:
-        self.w, why = 0., "fast"
+      if v > LIVE_MAX_MS and not (self.go and self.go_why == "fast"):
+        self.go, self.go_why = True, "fast"      # fades from the next frame; his hand or a wrong line still cut at once
     self.out = self.w * c + (1 - self.w) * model_curv
     self.last = (round(d, 2), round(math.degrees(a), 1), round(c, 4), round(self.w, 2))
     if self.w <= 0.:

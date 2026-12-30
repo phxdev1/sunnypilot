@@ -67,6 +67,12 @@ class Car:
     return evs, outs
 
 
+def lane_camera(c):
+  """a camera that keeps the lane once the car is out of a left turn and facing west; before that it has nothing to say"""
+  eh = tp.wrap(math.pi - c.h)
+  return (-0.4 * eh + 0.03 * (R - c.y)) if abs(eh) < math.radians(30) else 0.0
+
+
 def approach(car, plan, side=1, stop_y=-6.0):
   """drive up at 8 m/s with the turn asked for, slow, and stop short of the corner"""
   ev, _ = car.go(plan, 8.0, side, (stop_y - 20 - car.y) / 8.0)
@@ -80,13 +86,21 @@ def test_from_a_stop_it_follows_his_line_round_the_corner():
   car, plan = Car(lib), tp.TurnPlan(lib)
   ev = approach(car, plan)
   assert [e["e"] for e in ev] == ["start", "stopped"]          # rolling under 4 m/s it starts; stopping short ends that
-  ev, outs = car.go(plan, 3.0, 1, 30.0)
+  ev, outs = car.go(plan, 3.0, 1, 30.0, camera=lane_camera)
   assert ev[0]["e"] == "start" and ev[0]["n"] == 3 and ev[0]["side"] == 1
-  assert ev[-1]["e"] == "end" and ev[-1]["why"] == "end"
+  assert ev[-1]["e"] == "end" and ev[-1]["why"] == "camera"
   assert min(o for o in outs if o is not None) < -0.08          # a left is a negative command
   assert abs(tp.wrap(car.h - math.pi)) < math.radians(8)        # it came round to west
   assert abs(car.y - R) < 1.0                                   # in his lane out of the corner
-  assert ev[-1]["d"] > 55                                       # and the plan ran to the end of his line
+  assert ev[-1]["a"] > 85                                       # and the plan kept the car through the exit (Dec 29)
+
+
+def test_with_a_camera_that_asks_for_something_else_the_plan_runs_to_the_end_of_his_line():
+  lib = lib_of(track(), track(0.3), track(-0.3))
+  car, plan = Car(lib), tp.TurnPlan(lib)
+  approach(car, plan)
+  ev, _ = car.go(plan, 3.0, 1, 30.0, camera=-0.06)
+  assert ev[-1]["e"] == "end" and ev[-1]["why"] == "end" and ev[-1]["d"] > 55
 
 
 def test_the_plan_is_by_distance_so_a_slower_car_gets_the_same_turn():
@@ -100,15 +114,26 @@ def test_the_plan_is_by_distance_so_a_slower_car_gets_the_same_turn():
   assert abs(ends[0][0] - ends[1][0]) < 0.6 and abs(tp.wrap(ends[0][1] - ends[1][1])) < math.radians(5)
 
 
-def test_it_hands_back_to_the_camera_once_the_camera_sees_the_exit():
+def test_it_keeps_the_car_through_the_exit_and_hands_back_once_his_line_is_straight():
   lib = lib_of(track(), track(0.2))
   car, plan = Car(lib), tp.TurnPlan(lib)
   approach(car, plan)
   cam = lambda c: -0.1 if abs(tp.wrap(c.h - math.pi / 2)) > math.radians(40) and abs(tp.wrap(c.h - math.pi)) > 0.05 else 0.0
-  ev, outs = car.go(plan, 3.0, 1, 10.0, camera=cam)
+  ev, outs = car.go(plan, 3.0, 1, 25.0, camera=cam)
+  end = [e for e in ev if e["e"] == "end"][0]
+  assert end["why"] == "camera" and end["a"] > 85              # not mid-turn, as it did before Dec 29
+  assert plan.handover and plan.state == "done"
+
+
+def test_the_old_mid_turn_handover_is_one_switch_away(monkeypatch):
+  monkeypatch.setattr(tp, "EXIT_HOLD", False)
+  lib = lib_of(track(), track(0.2))
+  car, plan = Car(lib), tp.TurnPlan(lib)
+  approach(car, plan)
+  cam = lambda c: -0.1 if abs(tp.wrap(c.h - math.pi / 2)) > math.radians(40) and abs(tp.wrap(c.h - math.pi)) > 0.05 else 0.0
+  ev, _ = car.go(plan, 3.0, 1, 10.0, camera=cam)
   end = [e for e in ev if e["e"] == "end"][0]
   assert end["why"] == "camera" and 35 < end["a"] < 80
-  assert plan.handover and plan.state == "done"
 
 
 def test_camera_disagreeing_in_sign_does_not_take_the_car_back():
@@ -313,8 +338,8 @@ def live_start(lib, crawl=1.0):
 def test_from_a_stop_on_three_of_his_passes_the_plan_is_live_and_what_it_sends_makes_the_turn():
   car, plan, start, sent = live_start(three())
   assert start["e"] == "start" and start["live"] is True and start["shadow"] is None
-  ev, _ = car.go(plan, 3.0, 1, 30.0, sent=sent)
-  assert ev[-1]["e"] == "end" and ev[-1]["live"] is True
+  ev, _ = car.go(plan, 3.0, 1, 30.0, sent=sent, camera=lane_camera)
+  assert ev[-1]["e"] == "end" and ev[-1]["live"] is True and ev[-1]["why"] == "camera" and ev[-1]["a"] > 85
   assert min(c for c in sent if c is not None) < -0.08 and sent[-1] is None
   assert abs(tp.wrap(car.h - math.pi)) < math.radians(8) and abs(car.y - R) < 1.0
 
@@ -345,7 +370,7 @@ def roll_in(lib, monkey=None):
   car, plan = Car(lib), tp.TurnPlan(lib, steer=True)
   car.go(plan, 8.0, 1, (-18.0 - car.y) / 8.0)
   sent = []
-  ev, _ = car.go(plan, 3.5, 1, 20.0, sent=sent)
+  ev, _ = car.go(plan, 3.5, 1, 20.0, sent=sent, camera=lane_camera)
   return car, ev, sent
 
 
@@ -420,10 +445,13 @@ def test_a_car_that_is_not_following_the_plan_is_let_go():
   assert ev[0]["e"] == "end" and ev[0]["why"] == "off_line" and plan.cmd is None
 
 
-def test_too_fast_and_it_is_let_go():
+def test_too_fast_and_it_fades_out_in_half_a_second():
   car, plan, _, sent = live_start(three())
-  ev, _ = car.go(plan, 8.5, 1, 0.2, sent=sent)
+  n = len(sent)
+  ev, _ = car.go(plan, 8.5, 1, 1.0, sent=sent)
   assert ev[0]["e"] == "end" and ev[0]["why"] == "fast" and sent[-1] is None
+  held = [c for c in sent[n:] if c is not None]
+  assert 0.3 < len(held) * 0.05 <= tp.FAST_FADE_S + 0.11          # it lets go over FAST_FADE_S, never at a step
 
 
 def test_planner_sends_only_with_lateral_on_and_logs_what_it_sent(tmp_path):
