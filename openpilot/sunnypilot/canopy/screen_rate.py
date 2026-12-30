@@ -35,8 +35,14 @@ def looking(face_prob: float, yaw_rad: float) -> bool:
 
 
 class ScreenRate:
-  def __init__(self, sm=None, touched=lambda: False, off_path: str = OFF_PATH, clock=time.monotonic, sleep=time.sleep, frame_s: float = 1 / 60):
+  def __init__(self, sm=None, touched=lambda: False, off_path: str = OFF_PATH, clock=time.monotonic, sleep=time.sleep, frame_s: float = 1 / 60,
+               cue_up=None):
     self.sm, self.touched, self.clock, self.sleep, self.frame_s = sm, touched, clock, sleep, frame_s
+    if cue_up is None:
+      # Canopy drowsy cue (drowsy.py, Dec 29): while "Eyes closed" is up the screen draws every frame, like an alert
+      from openpilot.sunnypilot.canopy.drowsy import DrowsyLive
+      cue_up = DrowsyLive().up
+    self.cue_up = cue_up
     self.off = os.path.exists(off_path)
     self.busy_until = self.look_until = 0.0
     self.started = False      # set by the UI every frame
@@ -45,7 +51,8 @@ class ScreenRate:
     """Frames a second now, or None for every one the display takes."""
     now, sm = self.clock(), self.sm
     ss, cs = sm["selfdriveState"], sm["carState"]
-    if not self.started or not sm.alive["selfdriveState"] or ss.alertText1 or ss.alertText2 or cs.leftBlinker or cs.rightBlinker or self.touched():
+    if (not self.started or not sm.alive["selfdriveState"] or ss.alertText1 or ss.alertText2 or cs.leftBlinker or cs.rightBlinker
+        or self.touched() or self.cue_up()):
       self.busy_until = now + BUSY_S
     if now < self.busy_until:
       return None

@@ -63,6 +63,10 @@ SLOTS = {
   "merge_go": ("canopyMergeGo", "prompt_single_high.wav"),
   "merge_cancel": ("canopyMergeCancel", "prompt_single_low.wav"),
   "merge_expired": ("canopyMergeExpired", "refuse.wav"),
+  # Drowsy cue (Dec 29, drowsy.py): his eyes read closed with the head level at speed. Played once per cue, again every
+  # 4 s while it holds. Stock fallback is openpilot's loudest file, the take-control one (warningImmediate), so it wakes
+  # him before any custom file is on the comma; a custom drowsy.wav replaces it.
+  "drowsy": ("canopyDrowsy", "dm_critical.wav"),
 }
 
 

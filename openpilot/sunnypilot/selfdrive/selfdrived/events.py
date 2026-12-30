@@ -468,6 +468,16 @@ EVENTS_SP: dict[int, dict[str, Alert | AlertCallbackType]] = {
       Priority.MID, VisualAlert.none, AudibleAlertSP.canopyMergeCancel, 2.),
   },
 
+  # Canopy drowsy cue (drowsy.py, Dec 29): the sound only; the words ("Eyes closed", "Take a break") are the Canopy banner,
+  # so stock driver monitoring's own alerts keep the screen when they show. Again every 4 s while his eyes read closed.
+  EventNameSP.canopyDrowsy: {
+    ET.PERMANENT: Alert(
+      "",
+      "",
+      AlertStatus.normal, AlertSize.none,
+      Priority.MID, VisualAlert.none, AudibleAlertSP.canopyDrowsy, 1.6),
+  },
+
   EventNameSP.canopyMergeExpired: {
     ET.PERMANENT: Alert(
       "Signal expired",

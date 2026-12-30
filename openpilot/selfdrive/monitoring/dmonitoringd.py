@@ -16,6 +16,16 @@ def dmonitoringd_thread():
   DM = DriverMonitoring(rhd_saved=params.get_bool("IsRhdDetected"), always_on=params.get_bool("AlwaysOnDM"))
   demo_mode=False
 
+  # Canopy drowsy cue (sunnypilot/canopy/drowsy.py, Mark, Dec 29): reads the same driverStateV2 and speed after stock
+  # monitoring has run and published. It never writes into DM or sm, adds no service to sm, and any error switches it
+  # off for the drive. Stock awareness, alerts and lockouts are untouched.
+  drowsy = None
+  try:
+    from openpilot.sunnypilot.canopy.drowsy import DrowsyHook
+    drowsy = DrowsyHook()
+  except Exception:
+    drowsy = None
+
   # 20Hz <- dmonitoringmodeld
   while True:
     sm.update()
@@ -32,6 +42,12 @@ def dmonitoringd_thread():
     # publish
     dat = DM.get_state_packet(valid=valid)
     pm.send('driverMonitoringState', dat)
+
+    if drowsy is not None:
+      try:
+        drowsy.step(sm['driverStateV2'].leftDriverData, sm['carState'].vEgo, sm.valid['driverStateV2'] and not demo_mode)
+      except Exception:
+        drowsy = None
 
     # load live always-on toggle
     if sm['driverStateV2'].frameId % 40 == 1:

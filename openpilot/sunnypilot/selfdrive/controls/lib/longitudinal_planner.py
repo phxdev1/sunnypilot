@@ -27,6 +27,7 @@ from openpilot.sunnypilot.canopy.lane_hold import LaneHold
 from openpilot.sunnypilot.canopy.trouble_spot import TroubleSpots
 from openpilot.sunnypilot.canopy.curve_regen import CurveRegen
 from openpilot.sunnypilot.canopy.lc_announce import CueReader as LaneChangeCues
+from openpilot.sunnypilot.canopy.drowsy import LIVE_PATH as DROWSY_LIVE_PATH
 from openpilot.common.swaglog import cloudlog
 
 LongitudinalPlanSource = custom.LongitudinalPlanSP.LongitudinalPlanSource
@@ -47,6 +48,7 @@ class LongitudinalPlannerSP:
     self.closure_prompts = ClosurePrompts()
     self.lane_hold = LaneHold()
     self.lc_cues = LaneChangeCues()
+    self.drowsy_cues = LaneChangeCues(DROWSY_LIVE_PATH)
     self.red_light = RedLight()
     self.parking = Parking()
     self.auto_resume = AutoResumeShadow()
@@ -120,6 +122,14 @@ class LongitudinalPlannerSP:
                             "merge_expired": custom.OnroadEventSP.EventName.canopyMergeExpired}[cue[0]])
     except Exception:
       cloudlog.exception("canopy lane change announce failed")
+
+    # Canopy drowsy cue (dmonitoringd's canopy/drowsy.py decides): the sound once per cue file write, the banner carries the words
+    try:
+      cue, _ = self.drowsy_cues.poll()
+      if cue is not None and cue[0] == "drowsy":
+        self.events_sp.add(custom.OnroadEventSP.EventName.canopyDrowsy)
+    except Exception:
+      cloudlog.exception("canopy drowsy cue failed")
 
     # Canopy: hold-to-merge toward the route's exit lane, and a chime when a lane change is done but
     # the blinker is still on

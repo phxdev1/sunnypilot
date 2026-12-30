@@ -140,6 +140,7 @@ struct SelfdriveStateSP @0x81c2f05a394cf4af {
     canopyMergeGo @56;
     canopyMergeCancel @57;
     canopyMergeExpired @58;
+    canopyDrowsy @59;
   }
 }
 
@@ -418,6 +419,7 @@ struct OnroadEventSP @0xda96579883444c35 {
     canopyMergeGo @52;
     canopyMergeCancel @53;
     canopyMergeExpired @54;
+    canopyDrowsy @55;
   }
 }
 
