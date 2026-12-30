@@ -176,9 +176,20 @@ def rig(tmp_path):
   off = Offload(clock=lambda: t[0])          # not started: the test steps it, as the thread would
   h = DrowsyHook(offload=off, live_path=str(tmp_path / "shm" / "drowsy.json"), log_path=str(tmp_path / "data" / "drowsy.jsonl"),
                  off_path=str(tmp_path / "data" / "drowsy_off"), shadow_path=str(tmp_path / "data" / "drowsy_shadow"),
+                 ok_path=str(tmp_path / "data" / "haptic_ok"), haptic_off_path=str(tmp_path / "data" / "haptic_off"),
+                 haptic_path=str(tmp_path / "shm" / "haptic.json"),
                  post=lambda *a: posts.append(a), clear=lambda *a: clears.append(a), wall=lambda: t[0] + 1e9, clock=lambda: t[0], gps=False)
   off.step()
-  return N(h=h, off=off, t=t, posts=posts, clears=clears, dir=tmp_path, live=tmp_path / "shm" / "drowsy.json", log=tmp_path / "data" / "drowsy.jsonl")
+
+  def flag(name):
+    """Touch a /data/canopy flag and let the offload thread see it."""
+    (tmp_path / "data").mkdir(exist_ok=True)
+    (tmp_path / "data" / name).touch()
+    t[0] += D.FLAG_POLL_S
+    off.step()
+
+  return N(h=h, off=off, t=t, posts=posts, clears=clears, dir=tmp_path, live=tmp_path / "shm" / "drowsy.json", log=tmp_path / "data" / "drowsy.jsonl",
+           haptic=tmp_path / "shm" / "haptic.json", flag=flag)
 
 
 def drive(g, frames, v=29.0):
@@ -339,3 +350,153 @@ def test_dmonitoringd_runs_the_hook_after_publishing_and_never_lets_it_raise():
   assert "DM" not in block and "params" not in block and "pm." not in block, "the hook only reads sm: " + block
   assert "sm = messaging.SubMaster(['driverStateV2', 'extrinsicsCalibration', 'carState', 'selfdriveState', 'modelV2',\n" \
          "                            'carControl'], poll='driverStateV2')" in src, "the hook must not add a service to dmonitoringd's SubMaster"
+
+
+# --- quiet first (Mark, Dec 29 6:23 PM: "could we vibrate the steering wheel?") ---------------------------------------------
+
+def test_rule_tells_the_sustained_window_from_one_closure():
+  r = DrowsyRule()
+  warm(r)
+  feed(r, [ds(closed=True) for _ in range(3 * HZ)])
+  assert r.hold and r.how == "run" and not r.sustained
+  feed(r, [ds(closed=True) for _ in range(6 * HZ)])     # 9 s closed: 80% of the last 10 s
+  assert r.hold and r.sustained and r.how == "window"
+
+
+def test_quiet_early_stage_buzzes_1_s_without_sound():
+  c = DrowsyCue()
+  assert c.step(True, False, False, 100.0, sustained=False, quiet=True) == FIRE
+  assert c.stage == D.EARLY and not c.sound
+  assert c.buzz(100.5) and not c.buzz(101.1), "one buzz of 1 s"
+  assert c.step(True, False, False, 104.5, sustained=False, quiet=True) == REPEAT, "the banner is renewed every 4 s"
+  assert c.stage == D.EARLY and not c.sound
+
+
+def test_quiet_sustained_stage_buzzes_1_s_on_half_off_then_sound_after_5_s():
+  c = DrowsyCue()
+  c.step(True, False, False, 100.0, sustained=False, quiet=True)
+  assert c.step(True, False, False, 103.0, sustained=True, quiet=True) == D.UPGRADE
+  assert c.stage == D.SUSTAINED and not c.sound
+  assert c.buzz(103.5) and not c.buzz(104.2) and c.buzz(104.6) and not c.buzz(105.7), "1 s on, 0.5 s off from the upgrade"
+  assert c.step(True, False, False, 107.9, sustained=True, quiet=True) in (None, REPEAT)
+  assert not c.sound
+  assert c.step(True, False, False, 108.0, sustained=True, quiet=True) == D.SOUND
+  assert c.stage == D.SOUND and c.sound
+  assert c.buzz(108.2), "the buzz goes on under the sound"
+  assert c.step(True, False, False, 112.0, sustained=True, quiet=True) == REPEAT and c.sound
+  assert c.step(True, True, False, 112.5, sustained=False, quiet=True) == END
+  assert not c.buzz(112.6)
+
+
+def test_quiet_fire_on_an_already_sustained_rule_starts_at_the_sustained_stage():
+  c = DrowsyCue()
+  assert c.step(True, False, False, 100.0, sustained=True, quiet=True) == FIRE
+  assert c.stage == D.SUSTAINED and c.buzz(100.5)
+
+
+def test_without_quiet_the_cue_is_sound_at_once_as_before():
+  c = DrowsyCue()
+  assert c.step(True, False, False, 100.0, sustained=False, quiet=False) == FIRE
+  assert c.stage == D.SOUND and c.sound and not c.buzz(100.5)
+  assert c.step(True, False, False, 104.0, sustained=False, quiet=False) == REPEAT
+
+
+def test_quiet_lost_mid_cue_falls_to_sound_at_once():
+  c = DrowsyCue()
+  c.step(True, False, False, 100.0, sustained=False, quiet=True)
+  assert c.step(True, False, False, 100.5, sustained=False, quiet=False) == D.SOUND
+  assert c.stage == D.SOUND and not c.buzz(100.6)
+
+
+def haptic_on(rig):
+  rig.off.step()
+  if not rig.haptic.exists():
+    return False
+  d = json.loads(rig.haptic.read_text())
+  return d["source"] == "drowsy" and d["tone"] is None and (rig.t[0] + 1e9) - d["t"] <= 0.3
+
+
+def test_hook_without_haptic_ok_is_the_sound_cue(rig):
+  drive(rig, [ds() for _ in range(15 * HZ)])
+  assert drive(rig, [ds(closed=True) for _ in range(3 * HZ)]) == [FIRE]
+  rig.off.step()
+  live = json.loads(rig.live.read_text())
+  assert live["cue"] == "drowsy" and live["stage"] == D.SOUND and live["sound"] is True
+  assert not rig.haptic.exists(), "no buzz until Mark has felt it (haptic_ok)"
+
+
+def test_hook_with_haptic_ok_early_stage_buzzes_1_s_banner_and_no_sound(rig):
+  rig.flag("haptic_ok")
+  assert rig.h.quiet
+  drive(rig, [ds() for _ in range(15 * HZ)])
+  assert drive(rig, [ds(closed=True) for _ in range(3 * HZ)]) == [FIRE]
+  rig.off.step()
+  assert [p[1] for p in rig.posts] == [D.TEXT_EYES]
+  live = json.loads(rig.live.read_text())
+  assert live["state"] == "on" and live["cue"] == "drowsy_quiet" and live["stage"] == D.EARLY and live["sound"] is False and live["seq"] == 1
+  cue, _ = CueReader(str(rig.live)).poll(wall=rig.t[0] + 1e9)
+  assert cue is None or cue[0] != "drowsy", "plannerd plays the sound on cue drowsy only"
+  assert haptic_on(rig)                                        # 0.5 s into the buzz (the 3 s drive ran on past the fire)
+  drive(rig, [ds(closed=True) for _ in range(int(0.3 * HZ))])
+  assert haptic_on(rig), "renewed inside the 0.3 s freshness through the buzz (0.8 s in)"
+  drive(rig, [ds(closed=True) for _ in range(int(0.4 * HZ))])
+  rig.off.step()
+  assert not rig.haptic.exists(), "cleared at the end of the 1 s buzz (1.2 s in)"
+  lines = [json.loads(x) for x in rig.log.read_text().splitlines()]
+  assert lines[0]["ev"] == FIRE and lines[0]["stage"] == D.EARLY and lines[0]["quiet"] is True
+
+
+def test_hook_with_haptic_ok_sustained_pattern_then_sound_after_5_s(rig):
+  rig.flag("haptic_ok")
+  drive(rig, [ds() for _ in range(15 * HZ)])
+  evs = drive(rig, [ds(closed=True) for _ in range(14 * HZ)])
+  assert evs[0] == FIRE and D.UPGRADE in evs and D.SOUND in evs
+  assert evs.index(D.UPGRADE) < evs.index(D.SOUND)
+  rig.off.step()
+  live = json.loads(rig.live.read_text())
+  assert live["cue"] == "drowsy" and live["stage"] == D.SOUND and live["sound"] is True
+  lines = [json.loads(x) for x in rig.log.read_text().splitlines()]
+  assert [x["ev"] for x in lines] == [FIRE, D.UPGRADE, D.SOUND]
+  assert lines[1]["after_s"] == pytest.approx(5.5, abs=0.2), "the window fills 8 s into the closure, 5.5 s after the early fire"
+  assert lines[2]["after_s"] == pytest.approx(10.5, abs=0.2), "the sound 5 s after the sustained stage began"
+  drive(rig, [ds() for _ in range(3 * HZ)])
+  rig.off.step()
+  assert not rig.haptic.exists()
+  assert json.loads(rig.live.read_text())["state"] == "off"
+
+
+def test_hook_haptic_off_file_makes_it_sound_as_before_even_with_haptic_ok(rig):
+  rig.flag("haptic_ok")
+  rig.flag("haptic_off")
+  assert not rig.h.quiet
+  drive(rig, [ds() for _ in range(15 * HZ)])
+  drive(rig, [ds(closed=True) for _ in range(3 * HZ)])
+  rig.off.step()
+  assert json.loads(rig.live.read_text())["stage"] == D.SOUND and not rig.haptic.exists()
+
+
+def test_hook_shadow_never_buzzes(rig):
+  rig.flag("haptic_ok")
+  rig.flag("drowsy_shadow")
+  drive(rig, [ds() for _ in range(15 * HZ)])
+  drive(rig, [ds(closed=True) for _ in range(3 * HZ)])
+  rig.off.step()
+  assert not rig.haptic.exists() and rig.posts == []
+
+
+def test_hud_state_for_nav_is_the_live_file_while_fresh(tmp_path):
+  p = str(tmp_path / "drowsy.json")
+  assert D.hud_state(p, wall=lambda: 100.0) is None
+  D.write_live(p, {"t": 100.0, "state": "on", "cue": "drowsy_quiet", "text": "Eyes closed", "seq": 3, "ct": 100.0, "stage": "early", "sound": False})
+  st = D.hud_state(p, wall=lambda: 100.5)
+  assert st == {"state": "on", "stage": "early", "text": "Eyes closed", "seq": 3, "sound": False, "t": 100.0}
+  assert D.hud_state(p, wall=lambda: 100.0 + D.LIVE_FRESH_S + 0.1) is None, "a writer gone is no cue"
+  D.write_live(p, {"t": 101.0, "state": "off", "seq": 3})
+  assert D.hud_state(p, wall=lambda: 101.0) is None
+
+
+def test_hudd_frame_carries_drowsy_as_a_discrete_change():
+  src = (OPENPILOT / "sunnypilot" / "canopy" / "hudd.py").read_text()
+  assert '"drowsy": drowsy.hud_state(),' in src
+  skip = src[src.index("_HUD_SKIP"):].split("\n", 1)[0]
+  assert "drowsy" not in skip, "a stage change goes out at once"

@@ -16,7 +16,7 @@ from openpilot.sunnypilot.canopy.offload import Offload
 REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", ".."))
 CARD = os.path.join(REPO, "openpilot", "selfdrive", "car", "card.py")
 
-SCHEMA = """@0xd3b7a1c2e4f50618;
+SCHEMA = """@0xd3b7a1c2e4f5061a;
 struct CarControl {
   latActive @0 :Bool;
   actuators @1 :Actuators;

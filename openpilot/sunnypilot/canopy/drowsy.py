@@ -70,6 +70,19 @@ BREAK_WINDOW_S = 600.0
 FLAG_POLL_S = 2.0
 LIVE_FRESH_S = REPEAT_S + 2.0
 
+# Quiet first (Mark, Dec 29 6:23 PM: "Instead of the warning sound, could we vibrate the steering wheel?" Ashley is often
+# asleep beside him). With /data/canopy/haptic_ok (written once Mark has felt the buzz in the parked test, haptic_test.py)
+# the cue goes in stages: one closure of 2.5 s -> a 1 s wheel buzz and the banner, no sound; the sustained window -> a
+# buzz 1 s on, 0.5 s off and the banner; the sound only once the sustained stage has held SOUND_AFTER_S more with no
+# eyes-open, or at once when the buzz is off (haptic_off) or untested (no haptic_ok). Without haptic_ok nothing changes.
+EARLY, SUSTAINED, SOUND = "early", "sustained", "sound"
+UPGRADE = "upgrade"
+EARLY_BUZZ_S = 1.0
+BUZZ_ON_S, BUZZ_OFF_S = 1.0, 0.5
+SOUND_AFTER_S = 5.0
+HAPTIC_RENEW_S = 0.2        # under haptic.FRESH_S (0.3): the request is renewed through a buzz
+CUE_QUIET = "drowsy_quiet"  # the live file's cue name in the quiet stages: plannerd plays the sound on "drowsy" only
+
 WINDOW_N = WINDOW_S * HZ
 WINDOW_MIN = int(round(WINDOW_FRAC * WINDOW_N))
 RUN_N = int(round(RUN_S * HZ))
@@ -96,6 +109,7 @@ class DrowsyRule:
     self.down_deg = math.nan
     self.hold = False
     self.how = None           # "window" | "run" while hold
+    self.sustained = False    # the window rule holds (80% of the last 10 s), apart from one closure of 2.5 s
     self.v = 0.0
 
   @property
@@ -143,14 +157,15 @@ class DrowsyRule:
     self.open_n = 0 if closed else self.open_n + 1
     self.closed, self.level = closed, level
     if v > MIN_SPEED:
-      if self.run >= RUN_N:
-        self.hold, self.how = True, "run"
-      elif self.frames >= WINDOW_N and self.count >= WINDOW_MIN:
+      self.sustained = self.frames >= WINDOW_N and self.count >= WINDOW_MIN
+      if self.sustained:
         self.hold, self.how = True, "window"
+      elif self.run >= RUN_N:
+        self.hold, self.how = True, "run"
       else:
         self.hold, self.how = False, None
     else:
-      self.hold, self.how = False, None
+      self.hold, self.how, self.sustained = False, None, False
     return self.hold
 
   def numbers(self):
@@ -173,8 +188,26 @@ class DrowsyCue:
     self.fire_t = 0.0
     self.last_cue_t = 0.0
     self.repeats = 0
+    self.stage = None                  # EARLY | SUSTAINED | SOUND while active
+    self.stage_t = 0.0                 # when the stage began
 
-  def step(self, hold, eyes_open, standstill, now):
+  @property
+  def sound(self):
+    return self.active and self.stage == SOUND
+
+  def buzz(self, now):
+    """Is the wheel buzz on at now? EARLY: EARLY_BUZZ_S once; SUSTAINED and SOUND: BUZZ_ON_S on, BUZZ_OFF_S off from the
+    sustained stage's start. Never in a cue that went straight to sound (no haptic_ok)."""
+    if not self.active or self.stage is None:
+      return False
+    if self.stage == EARLY:
+      return now - self.fire_t < EARLY_BUZZ_S
+    if self.stage_t < 0:
+      return False
+    return (now - self.stage_t) % (BUZZ_ON_S + BUZZ_OFF_S) < BUZZ_ON_S
+
+  def step(self, hold, eyes_open, standstill, now, sustained=False, quiet=False):
+    """Returns FIRE, UPGRADE (early -> sustained), SOUND (the sound stage begins), REPEAT, END or None."""
     if not self.active:
       if hold and self.armed:
         self.active, self.armed = True, False
@@ -184,6 +217,12 @@ class DrowsyCue:
         self.text = TEXT_BREAK if len(self.fires) >= 2 else TEXT_EYES
         self.fire_t = self.last_cue_t = now
         self.repeats = 0
+        if not quiet:
+          self.stage, self.stage_t = SOUND, -1.0    # as SPEC.md: the sound at once, no buzz
+        elif sustained:
+          self.stage, self.stage_t = SUSTAINED, now
+        else:
+          self.stage, self.stage_t = EARLY, now
         return FIRE
       if not hold:
         self.armed = True
@@ -191,6 +230,17 @@ class DrowsyCue:
     if eyes_open or standstill:
       self.active = False
       return END
+    if self.stage != SOUND:
+      if not quiet:
+        # the buzz went off or was never proved while the cue is up: the sound now, and no buzz pattern
+        self.stage, self.stage_t, self.last_cue_t = SOUND, -1.0, now
+        return SOUND
+      if self.stage == EARLY and sustained:
+        self.stage, self.stage_t, self.last_cue_t = SUSTAINED, now, now
+        return UPGRADE
+      if self.stage == SUSTAINED and now - self.stage_t >= SOUND_AFTER_S:
+        self.stage, self.last_cue_t = SOUND, now    # stage_t stays: the buzz pattern goes on under the sound
+        return SOUND
     if now - self.last_cue_t >= REPEAT_S:
       self.last_cue_t = now
       self.repeats += 1
@@ -214,8 +264,17 @@ class DrowsyHook:
   """The glue inside dmonitoringd. step() per driverStateV2; every file goes through the offload thread."""
 
   def __init__(self, offload=None, live_path=LIVE_PATH, log_path=LOG_PATH, off_path=OFF_PATH, shadow_path=SHADOW_PATH,
-               post=None, clear=None, wall=time.time, clock=time.monotonic, gps=True):
+               post=None, clear=None, wall=time.time, clock=time.monotonic, gps=True,
+               ok_path=None, haptic_off_path=None, haptic_path=None):
     from openpilot.sunnypilot.canopy.offload import Offload, append_line
+    from openpilot.sunnypilot.canopy import haptic
+    self.ok_path = haptic.OK_PATH if ok_path is None else ok_path
+    self.haptic_off_path = haptic.OFF_PATH if haptic_off_path is None else haptic_off_path
+    self.haptic_path = haptic.REQUEST_PATH if haptic_path is None else haptic_path
+    self._request, self._clear_haptic = haptic.request, haptic.clear
+    self.quiet = False          # haptic_ok and not haptic_off: the quiet stages are on
+    self._buzz = False
+    self._renew_t = -1e18
     if post is None or clear is None:
       from openpilot.sunnypilot.canopy import banner
       post = banner.post if post is None else post
@@ -243,6 +302,7 @@ class DrowsyHook:
   def _poll_flags(self):
     self.off = os.path.exists(self.off_path)
     self.shadow = os.path.exists(self.shadow_path)
+    self.quiet = os.path.exists(self.ok_path) and not os.path.exists(self.haptic_off_path)
 
   def _poll_gps(self):
     try:
@@ -259,33 +319,54 @@ class DrowsyHook:
   # --- the 20 Hz loop: memory only ---------------------------------------------------------------------------------
 
   def step(self, ds, v, valid=True):
-    """Returns the cue event this frame (FIRE, REPEAT, END) or None."""
+    """Returns the cue event this frame (FIRE, UPGRADE, SOUND, REPEAT, END) or None."""
     if self.off:
       if self.cue.active:
         self._end("off")
       return None
     self.rule.step(ds, v, valid)
-    ev = self.cue.step(self.rule.hold, self.rule.open, v < STANDSTILL, self._clock())
+    now = self._clock()
+    ev = self.cue.step(self.rule.hold, self.rule.open, v < STANDSTILL, now, sustained=self.rule.sustained, quiet=self.quiet)
     if ev == FIRE:
       self.seq += 1
-      rec = {"ev": FIRE, "text": self.cue.text, "shadow": self.shadow, "fires_10min": len(self.cue.fires), **self.rule.numbers()}
+      rec = {"ev": FIRE, "text": self.cue.text, "shadow": self.shadow, "fires_10min": len(self.cue.fires), **self._stage()}
       self._log(rec)
-      if not self.shadow:
-        self.offload.submit(self._post, BANNER_SOURCE, self.cue.text, "heads_up", LIVE_FRESH_S)
-        self.offload.submit(write_live, self.live_path, self._live("on", self.cue.text))
+      self._show()
+    elif ev in (UPGRADE, SOUND):
+      self.seq += 1
+      self._log({"ev": ev, "after_s": round(now - self.cue.fire_t, 1), "shadow": self.shadow, **self._stage()})
+      self._show()
     elif ev == REPEAT:
       self.seq += 1
-      if not self.shadow:
-        self.offload.submit(self._post, BANNER_SOURCE, self.cue.text, "heads_up", LIVE_FRESH_S)
-        self.offload.submit(write_live, self.live_path, self._live("on", self.cue.text))
+      self._show()
     elif ev == END:
       self._end("standstill" if v < STANDSTILL else "eyes_open")
+    self._haptic(now)
     return ev
+
+  def _stage(self):
+    return {"stage": self.cue.stage, "quiet": self.quiet, **self.rule.numbers()}
+
+  def _show(self):
+    """The banner and the live file (the sound through cue "drowsy" only in the sound stage). Not in shadow."""
+    if not self.shadow:
+      self.offload.submit(self._post, BANNER_SOURCE, self.cue.text, "heads_up", LIVE_FRESH_S)
+      self.offload.submit(write_live, self.live_path, self._live("on", self.cue.text))
+
+  def _haptic(self, now):
+    """The wheel buzz: the request renewed every HAPTIC_RENEW_S while the cue's pattern is on, cleared at its off edge."""
+    on = self.cue.buzz(now) and not self.shadow
+    if on and now - self._renew_t >= HAPTIC_RENEW_S:
+      self._renew_t = now
+      self.offload.submit(self._request, FEATURE, None, self.haptic_path, self._wall())
+    elif self._buzz and not on:
+      self.offload.submit(self._clear_haptic, self.haptic_path)
+    self._buzz = on
 
   def _end(self, why):
     self.cue.active = False
     rec = {"ev": END, "why": why, "after_s": round(self._clock() - self.cue.fire_t, 1), "repeats": self.cue.repeats, "shadow": self.shadow,
-           **self.rule.numbers()}
+           **self._stage()}
     self._log(rec)
     if not self.shadow:
       self.offload.submit(self._clear, BANNER_SOURCE)
@@ -297,7 +378,25 @@ class DrowsyHook:
 
   def _live(self, state, text):
     now = self._wall()
-    return {"t": round(now, 2), "state": state, "cue": FEATURE, "text": text, "seq": self.seq, "ct": round(now, 2)}
+    sound = self.cue.sound
+    return {"t": round(now, 2), "state": state, "cue": FEATURE if sound else CUE_QUIET, "text": text, "seq": self.seq, "ct": round(now, 2),
+            "stage": self.cue.stage if state == "on" else None, "sound": sound}
+
+
+def hud_state(path=LIVE_PATH, wall=time.time):
+  """The cue for hudd's /hud frame (Nav's second quiet channel: the phone's vibration and the Pip note): {state, stage,
+  text, seq, sound, t} while the live file says on and is fresh, else None. Never raises."""
+  try:
+    st = os.stat(path)
+    if wall() - st.st_mtime > LIVE_FRESH_S:
+      return None
+    with open(path) as f:
+      d = json.load(f)
+    if not isinstance(d, dict) or d.get("state") != "on" or wall() - float(d.get("t", 0.0)) > LIVE_FRESH_S:
+      return None
+    return {"state": "on", "stage": d.get("stage"), "text": d.get("text"), "seq": d.get("seq"), "sound": bool(d.get("sound")), "t": d.get("t")}
+  except (OSError, ValueError, TypeError):
+    return None
 
 
 class DrowsyLive:

@@ -64,6 +64,9 @@ the tailnet and nowhere else (not from the LTE side, not from home Wi-Fi).
                "age_s"}, nearest first, at most 8. GET /rear answers {"rear": ...} and the bus carries it (topic "rear",
                key "around") at most 2/s. Display and logging only: the live blind spot still comes from leaf_bsm.py
                in card, and nothing that steers or changes lanes reads this. /data/canopy/rear_off stops it.
+  /hud "drowsy" (Dec 30): the Canopy drowsy cue while it is up (canopy/drowsy.py): {"state": "on", "stage": early|sustained|sound,
+               "text", "seq", "sound", "t"}, null otherwise. Nav buzzes the phone (and so the watch) on a new seq and shows the
+               Pip note; the comma's sound plays only in the sound stage.
   /hud "gear" (Dec 22): "P", "R", "N" or "D" from carState.gearShifter (null when unknown); a change goes out at once.
   /hud "lanechange" (Dec 19): a lane change Canopy announces before it moves (canopy/lc_announce.py), from
                /dev/shm/canopy/lane_change.json while under 2 s old, else null: {"id", "phase": pause|blocked|go|cancel|chime,
@@ -104,6 +107,7 @@ from openpilot.common.params import Params
 from openpilot.sunnypilot.canopy import banner
 from openpilot.sunnypilot.canopy import bus as canopy_bus
 from openpilot.sunnypilot.canopy import cars as cars_map
+from openpilot.sunnypilot.canopy import drowsy
 from openpilot.sunnypilot.canopy import green_wave
 from openpilot.sunnypilot.canopy import heads as canopy_heads
 from openpilot.sunnypilot.canopy import hotspot_prefer
@@ -716,6 +720,9 @@ def build_frame(sm) -> dict:
     "lanechange": lane_change(),
     "merge": merge(),
     "gear": gear_letter(cs.gearShifter),
+    # Dec 30: the drowsy cue (canopy/drowsy.py) for Nav's quiet channel: {state, stage: early|sustained|sound, text, seq,
+    # sound, t} while it is up, else null; a stage change goes out at once (not in _HUD_SKIP)
+    "drowsy": drowsy.hud_state(),
   }
   lk = None
   try:
