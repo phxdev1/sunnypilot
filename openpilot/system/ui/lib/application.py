@@ -168,6 +168,10 @@ class MouseState:
     self._exit_event = threading.Event()
     self._thread = None
 
+  @property
+  def pending(self) -> bool:
+    return len(self._events) > 0
+
   def get_events(self) -> list[MouseEvent]:
     with self._lock:
       events = list(self._events)
@@ -244,6 +248,7 @@ class GuiApplication(GuiApplicationExt):
     self._ffmpeg_stop_event: threading.Event | None = None
     self._textures: dict[str, rl.Texture] = {}
     self._target_fps: int = _DEFAULT_FPS
+    self.frame_wait: Callable[[float], None] | None = None   # after a frame: waits until the next is due (canopy/screen_rate.py)
     self._last_fps_log_time: float = time.monotonic()
     self._frame = 0
     self._window_close_requested = False
@@ -602,6 +607,10 @@ class GuiApplication(GuiApplicationExt):
     return self._mouse_events
 
   @property
+  def touch_pending(self) -> bool:
+    return self._mouse.pending or self._last_mouse_event.left_down
+
+  @property
   def last_mouse_event(self) -> MouseEvent:
     return self._last_mouse_event
 
@@ -687,6 +696,9 @@ class GuiApplication(GuiApplicationExt):
           self._draw_grid()
 
         rl.end_drawing()
+
+        if self.frame_wait is not None:
+          self.frame_wait(frame_start)
 
         if RECORD:
           image = rl.load_image_from_texture(self._render_texture.texture)
@@ -820,6 +832,8 @@ class GuiApplication(GuiApplicationExt):
     rl.set_trace_log_callback(self._trace_log_callback)
 
   def _monitor_fps(self):
+    if self.frame_wait is not None and not STRICT_MODE:
+      return   # slow on purpose
     fps = rl.get_fps()
 
     # Log FPS drop below threshold at regular intervals

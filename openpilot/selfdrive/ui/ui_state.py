@@ -299,6 +299,7 @@ class Device(DeviceSP):
     self._offroad_brightness: int = BACKLIGHT_OFFROAD
     self._last_brightness: int = 0
     self._brightness_filter = FirstOrderFilter(BACKLIGHT_OFFROAD, 10.00, 1 / gui_app.target_fps)
+    self._brightness_at = 0.0
     self._brightness_thread: threading.Thread | None = None
     self._brightness_event = threading.Event()
     self._brightness_target: int = 0
@@ -374,6 +375,11 @@ class Device(DeviceSP):
 
       clipped_brightness = float(np.interp(clipped_brightness, [0, 1], [min_brightness, 100]))
 
+    # by the clock, not by the frame: the screen is drawn at 4 to 60 a second (canopy/screen_rate.py)
+    now = time.monotonic()
+    self._brightness_filter.dt = min(1.0, max(0.0, now - self._brightness_at))
+    self._brightness_filter.update_alpha(10.00)
+    self._brightness_at = now
     brightness = round(self._brightness_filter.update(clipped_brightness))
 
     if gui_app.sunnypilot_ui():
