@@ -68,15 +68,15 @@ def park(v=0.0):
 
 # --- the request and its reader --------------------------------------------------------------------------------------
 
-def test_a_request_is_fresh_for_0_3_s_then_lapses(rig):
+def test_a_request_is_fresh_for_half_a_second_then_lapses(rig):
   assert not rig.h.fresh()
   H.request("drowsy", path=rig.path, now=rig.t[0])
-  rig.poll()
+  rig.poll()                                   # the clock moved POLL_S
   assert rig.h.fresh()
-  rig.t[0] += 0.24
+  rig.t[0] += H.FRESH_S - H.POLL_S - 0.01
   assert rig.h.fresh()
   rig.t[0] += 0.02
-  assert not rig.h.fresh(), "a writer that stops renewing loses the buzz inside 0.3 s"
+  assert not rig.h.fresh(), "a writer that stops renewing loses the buzz inside 0.5 s"
 
 
 def test_the_off_file_stops_every_request(rig):
@@ -258,7 +258,7 @@ def test_parked_test_holds_the_flash_2_s_and_reports_what_went_out(tmp_path):
   ok, report = pt.run("flash")
   assert ok
   assert t[0] - 100.0 == pytest.approx(2.0, abs=0.11), "held 2 s"
-  assert len(writes) >= 18 and all(w["source"] == "haptic_test" and w.get("tone") is None for w in writes), "renewed inside the 0.3 s freshness"
+  assert len(writes) >= 18 and all(w["source"] == "haptic_test" and w.get("tone") is None for w in writes), "renewed inside the freshness"
   assert "both lane flash bits" in report and "LKAS" not in report
   assert not os.path.exists(tmp_path / "h.json"), "cleared at the end"
 
@@ -292,3 +292,11 @@ def test_request_file_has_time_source_and_tone(tmp_path):
   assert d == {"t": 5.0, "source": "drowsy", "tone": None}
   H.request("haptic_test", tone=2, path=p, now=6.0)
   assert json.load(open(p))["tone"] == 2
+
+
+def test_a_buzz_has_no_gap_at_the_worst_timing():
+  """A renewal reaches card late by: the writer's 20 Hz step, its offload tick, card's poll (its period plus one tick).
+  The request must still be fresh then, or the flash flags drop out for a few frames in the middle of a buzz."""
+  from openpilot.sunnypilot.canopy import drowsy, offload
+  worst = drowsy.HAPTIC_RENEW_S + 1 / drowsy.HZ + offload.TICK_S + H.POLL_S + offload.TICK_S
+  assert worst < H.FRESH_S - 0.1, f"worst renewal age {worst:.2f} s against {H.FRESH_S} s"

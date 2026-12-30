@@ -93,7 +93,7 @@ UPGRADE = "upgrade"
 EARLY_BUZZ_S = 1.0
 BUZZ_ON_S, BUZZ_OFF_S = 1.0, 0.5
 SOUND_AFTER_S = 5.0
-HAPTIC_RENEW_S = 0.2        # under haptic.FRESH_S (0.3): the request is renewed through a buzz
+HAPTIC_RENEW_S = 0.1        # well under haptic.FRESH_S (0.5): no gap in a buzz, whatever the two offload threads' ticks
 CUE_QUIET = "drowsy_quiet"  # the live file's cue name in the quiet stages: plannerd plays the sound on "drowsy" only
 
 # Slow down (Mark, Dec 29 6:41 PM)

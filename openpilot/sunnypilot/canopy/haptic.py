@@ -7,7 +7,7 @@ hudControl.leftLaneDepart / rightLaneDepart onto them). The stock camera set the
 the wheel buzz is NOT known yet: haptic_test.py is the parked test that answers it with Mark in the seat.
 
 A request is a file in memory, /dev/shm/canopy/haptic.json {"t", "source", "tone"}, fresh for FRESH_S: the writer renews it
-while it wants the buzz, and a writer that dies loses the buzz inside 0.3 s. card.py (100 Hz) reads it on its offload
+while it wants the buzz, and a writer that dies loses the buzz inside 0.5 s. card.py (100 Hz) reads it on its offload
 thread, never in the loop, and while a request is fresh shape() hands the controller a CarControl with both flags set.
 Nothing else in the message changes and the steering command is untouched (haptic_check.py runs the real controller
 and proves sendcan byte-identical except those two bits).
@@ -26,7 +26,7 @@ REQUEST_PATH = "/dev/shm/canopy/haptic.json"
 OFF_PATH = "/data/canopy/haptic_off"
 OK_PATH = "/data/canopy/haptic_ok"
 
-FRESH_S = 0.3
+FRESH_S = 0.5            # a renewal takes up to 0.3 s to reach card (writer's step, its offload tick, card's poll): see test_haptic
 POLL_S = 0.05            # the offload thread's own tick
 FLAG_POLL_S = 2.0
 STANDSTILL = 0.5         # m/s
